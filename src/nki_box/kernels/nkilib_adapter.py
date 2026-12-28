@@ -110,7 +110,11 @@ def resolve_nkilib_callable(kernel_name: str) -> tuple[Any | None, NkilibProbeRe
         )
 
     for module_path in spec.candidate_modules:
-        if importlib.util.find_spec(module_path) is None:
+        try:
+            found_spec = importlib.util.find_spec(module_path)
+        except ModuleNotFoundError:
+            found_spec = None
+        if found_spec is None:
             continue
         try:
             mod = importlib.import_module(module_path)

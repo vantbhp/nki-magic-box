@@ -3,14 +3,34 @@
 
 from __future__ import annotations
 
+import importlib
+import json
 import re
+import struct
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import yaml
+from numpy.typing import NDArray
 
 from nki_box.contracts.archetype import ArchSpec, QuantSuffixSpec
+
+_SAFETENSORS_DTYPE_MAP: dict[str, Any] = {
+    "BOOL": np.bool_,
+    "U8": np.uint8,
+    "I8": np.int8,
+    "I16": np.int16,
+    "U16": np.uint16,
+    "F16": np.float16,
+    "I32": np.int32,
+    "U32": np.uint32,
+    "F32": np.float32,
+    "I64": np.int64,
+    "U64": np.uint64,
+    "F64": np.float64,
+}
 
 
 def _default_archetypes_dir() -> Path:
@@ -201,3 +221,73 @@ def map_safetensor_keys(
 
     unmapped = sorted(raw_key_set - consumed)
     return mapped, unmapped
+
+
+def read_safetensors_file(path: str | Path) -> dict[str, NDArray[Any]]:
+    """Read tensors from a Hugging Face `.safetensors` binary file into NumPy arrays.
+
+    Uses `safetensors.numpy.load_file` when installed, and falls back to an exact
+    Safetensors binary-format parser (8-byte little-endian header length + JSON metadata
+    + contiguous little-endian tensor payloads) when running without optional deps.
+    """
+    file_path = Path(path)
+    if not file_path.is_file():
+        raise FileNotFoundError(f"Safetensors file not found: {file_path}")
+
+    try:
+        st_numpy = importlib.import_module("safetensors.numpy")
+        loaded = st_numpy.load_file(str(file_path))
+        return {str(k): np.asarray(v) for k, v in loaded.items()}
+    except ImportError:
+        pass
+
+    raw = file_path.read_bytes()
+    if len(raw) < 8:
+        raise ValueError(f"Invalid safetensors file (too short): {file_path}")
+    (header_len,) = struct.unpack("<Q", raw[:8])
+    data_start = 8 + header_len
+    if data_start > len(raw):
+        raise ValueError(f"Corrupt safetensors header length {header_len} in {file_path}")
+
+    header = json.loads(raw[8:data_start].decode("utf-8"))
+    if not isinstance(header, dict):
+        raise ValueError(f"Safetensors header must be a JSON object: {file_path}")
+
+    tensors: dict[str, NDArray[Any]] = {}
+    payload = memoryview(raw)[data_start:]
+    for key, meta in header.items():
+        if key == "__metadata__":
+            continue
+        if not isinstance(meta, dict):
+            raise ValueError(f"Invalid tensor metadata for '{key}' in {file_path}")
+        dtype_tag = str(meta["dtype"])
+        if dtype_tag not in _SAFETENSORS_DTYPE_MAP:
+            raise ValueError(f"Unsupported safetensors dtype '{dtype_tag}' for tensor '{key}'")
+        np_dtype = np.dtype(_SAFETENSORS_DTYPE_MAP[dtype_tag]).newbyteorder("<")
+        shape = tuple(int(d) for d in meta["shape"])
+        start, end = int(meta["data_offsets"][0]), int(meta["data_offsets"][1])
+        arr = np.frombuffer(payload[start:end], dtype=np_dtype).reshape(shape).copy()
+        tensors[str(key)] = arr
+    return tensors
+
+
+def load_safetensors_mapped(
+    path: str | Path,
+    spec: ArchSpec,
+    *,
+    num_layers: int,
+    num_experts: int = 0,
+) -> tuple[dict[str, NDArray[Any]], dict[str, str], list[str]]:
+    """Load a `.safetensors` file and remap every tensor onto canonical NKI Magic Box slots.
+
+    Returns `(mapped_tensors, key_map, unmapped_raw_keys)`.
+    """
+    raw_tensors = read_safetensors_file(path)
+    key_map, unmapped = map_safetensor_keys(
+        spec,
+        raw_tensors.keys(),
+        num_layers=num_layers,
+        num_experts=num_experts,
+    )
+    mapped_tensors = {slot: raw_tensors[raw_key] for slot, raw_key in key_map.items()}
+    return mapped_tensors, key_map, unmapped

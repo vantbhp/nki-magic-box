@@ -19,8 +19,10 @@ from nki_box.archetypes.sparse_moe import SparseMoEArchetype
 from nki_box.archetypes.yaml_mapper import (
     list_arch_specs,
     load_arch_spec,
+    load_safetensors_mapped,
     map_safetensor_keys,
     match_arch_spec,
+    read_safetensors_file,
 )
 from nki_box.contracts.archetype import ArchetypeKind
 
@@ -57,6 +59,8 @@ __all__ = [
     "infer_model_metadata",
     "list_arch_specs",
     "load_arch_spec",
+    "load_safetensors_mapped",
     "map_safetensor_keys",
     "match_arch_spec",
+    "read_safetensors_file",
 ]

@@ -3,6 +3,7 @@
 
 from nki_box.kernels.ssm.linear_ssm_decode import (
     SbufPinningCapacity,
+    get_linear_ssm_decode_nki_kernel,
     linear_ssm_decode_nki,
     reference_gated_deltanet_chunkwise,
     reference_gated_deltanet_recurrent,
@@ -13,6 +14,7 @@ from nki_box.kernels.ssm.linear_ssm_decode import (
 
 __all__ = [
     "SbufPinningCapacity",
+    "get_linear_ssm_decode_nki_kernel",
     "linear_ssm_decode_nki",
     "reference_gated_deltanet_chunkwise",
     "reference_gated_deltanet_recurrent",

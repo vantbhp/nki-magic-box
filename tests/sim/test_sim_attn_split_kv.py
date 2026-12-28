@@ -6,15 +6,18 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
+from nki_box.contracts.kernel import AllocatorMode
 from nki_box.kernels.attn import (
     dequantize_fp8_e4m3fn,
+    get_flash_attn_gqa_nki_kernel,
     quantize_fp8_e4m3fn,
     reference_flash_attn_gqa_split_kv,
     reference_mla_absorbed_attention,
     reference_mla_unabsorbed_attention,
+    simulate_flash_attn_gqa,
     simulate_flash_attn_single_head,
 )
-from nki_box.kernels.dispatch import is_nki_sdk_available
+from nki_box.kernels.dispatch import is_nki_kernel_instance
 
 
 def test_gqa_split_kv_matches_unsplit_global_and_sliding_window() -> None:
@@ -82,16 +85,56 @@ def test_mla_low_rank_absorbed_matches_unabsorbed_decompressed() -> None:
 
 
 @pytest.mark.nki_sdk
-@pytest.mark.skipif(not is_nki_sdk_available(), reason="Requires AWS Neuron NKI SDK (Linux x86_64)")
-def test_nki_simulate_flash_attn_single_head() -> None:
-    """Real `nki.simulate` test for FlashAttention single-head kernel (Linux x86_64 CI)."""
+def test_nki_simulate_flash_attn_single_head(require_nki_sim: None) -> None:
+    """Real `nki.simulate` test for tiled FlashAttention single-head slice (non-causal)."""
+    del require_nki_sim
+    assert is_nki_kernel_instance(get_flash_attn_gqa_nki_kernel(AllocatorMode.COLORING))
+
     rng = np.random.default_rng(88)
-    q = rng.normal(0.0, 0.3, size=(128, 64)).astype(np.float32)
+    q = rng.normal(0.0, 0.3, size=(64, 64)).astype(np.float32)
     k = rng.normal(0.0, 0.3, size=(128, 64)).astype(np.float32)
     v = rng.normal(0.0, 0.3, size=(128, 64)).astype(np.float32)
 
-    sim_out = simulate_flash_attn_single_head(q, k, v)
+    sim_out = simulate_flash_attn_single_head(q, k, v, causal=False, kv_block_size=64)
     ref_out = reference_flash_attn_gqa_split_kv(
         q[None, None, :, :], k[None, None, :, :], v[None, None, :, :], causal=False
     )[0, 0]
+    np.testing.assert_allclose(sim_out, ref_out, rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.nki_sdk
+@pytest.mark.parametrize(
+    ("s_q", "s_kv", "kv_block_size", "causal"),
+    [
+        (64, 128, 32, True),
+        (1, 128, 32, True),
+        (32, 128, 64, False),
+    ],
+)
+def test_nki_simulate_flash_attn_multihead_gqa_causal_tiled(
+    require_nki_sim: None,
+    s_q: int,
+    s_kv: int,
+    kv_block_size: int,
+    causal: bool,
+) -> None:
+    """Real `nki.simulate` parity for tiled multi-head GQA (`H_q=8, H_kv=2`) with causal mask."""
+    del require_nki_sim
+    assert is_nki_kernel_instance(get_flash_attn_gqa_nki_kernel(AllocatorMode.LINEAR))
+
+    rng = np.random.default_rng(100 + s_q + kv_block_size + int(causal))
+    q = rng.normal(0.0, 0.35, size=(1, 8, s_q, 64)).astype(np.float32)
+    k = rng.normal(0.0, 0.35, size=(1, 2, s_kv, 64)).astype(np.float32)
+    v = rng.normal(0.0, 0.35, size=(1, 2, s_kv, 64)).astype(np.float32)
+
+    sim_out = simulate_flash_attn_gqa(
+        q,
+        k,
+        v,
+        causal=causal,
+        kv_block_size=kv_block_size,
+        allocator_mode=AllocatorMode.LINEAR,
+    )
+    ref_out = reference_flash_attn_gqa_split_kv(q, k, v, causal=causal, num_kv_splits=1)
+    assert sim_out.shape == ref_out.shape
     np.testing.assert_allclose(sim_out, ref_out, rtol=2e-2, atol=2e-2)

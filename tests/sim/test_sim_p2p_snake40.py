@@ -10,11 +10,12 @@ from nki_box.kernels.comm import (
     build_snake_pp_tp_pairs,
     mailbox_bucket_table,
     mailbox_token_capacity,
+    nki_comm_p2p_send_recv_nki,
     reference_snake_p2p_exchange,
     run_multi_rank_p2p_simulation,
     select_mailbox_bucket,
 )
-from nki_box.kernels.dispatch import is_nki_sdk_available
+from nki_box.kernels.dispatch import is_nki_kernel_instance
 
 
 def test_static_mailbox_bucket_selection_and_token_capacities() -> None:
@@ -61,9 +62,11 @@ def test_snake_pp5_tp8_world40_p2p_exchange_oracle() -> None:
 
 
 @pytest.mark.nki_sdk
-@pytest.mark.skipif(not is_nki_sdk_available(), reason="Requires AWS Neuron NKI SDK (Linux x86_64)")
-def test_nki_multi_rank_simulate_snake_p2p() -> None:
+def test_nki_multi_rank_simulate_snake_p2p(require_nki_sim: None) -> None:
     """Real `nki.multi_rank_simulate` test for Snake PP=2 x TP=2 (`world_size=4` CI RAM budget)."""
+    del require_nki_sim
+    assert is_nki_kernel_instance(nki_comm_p2p_send_recv_nki)
+
     rank_inputs = [np.full((16, 64), float(r + 1), dtype=np.float32) for r in range(4)]
     outputs = run_multi_rank_p2p_simulation(rank_inputs, pp_degree=2, tp_degree=2, wrap_ring=True)
     assert len(outputs) == 4

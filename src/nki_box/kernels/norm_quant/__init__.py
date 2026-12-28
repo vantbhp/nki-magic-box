@@ -6,6 +6,7 @@ from nki_box.kernels.norm_quant.fused_rmsnorm_quant import (
     FusedRmsNormQuantOutput,
     dispatch_rmsnorm_quant_nkilib,
     fused_rmsnorm_quant_nki,
+    get_fused_rmsnorm_quant_nki_kernel,
     reference_fused_rmsnorm_quant,
     simulate_fused_rmsnorm_quant,
 )
@@ -15,6 +16,7 @@ __all__ = [
     "FusedRmsNormQuantOutput",
     "dispatch_rmsnorm_quant_nkilib",
     "fused_rmsnorm_quant_nki",
+    "get_fused_rmsnorm_quant_nki_kernel",
     "reference_fused_rmsnorm_quant",
     "simulate_fused_rmsnorm_quant",
 ]

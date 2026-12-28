@@ -16,11 +16,12 @@ from nki_box.contracts.kernel import (
 )
 from nki_box.kernels.dispatch import (
     build_compile_config,
-    is_nki_sdk_available,
+    is_nki_kernel_instance,
     select_kernel_backend,
 )
 from nki_box.kernels.mxfp4 import (
     dequantize_mxfp4,
+    get_trn2_mxfp4_nki_kernel,
     quantize_to_mxfp4,
     reference_mxfp4_moe_gemm,
     reference_mxfp4_swiglu_expert,
@@ -127,20 +128,50 @@ def test_trn2_vs_trn3_backend_dispatch_and_compile_config() -> None:
 
 
 @pytest.mark.nki_sdk
-@pytest.mark.skipif(not is_nki_sdk_available(), reason="Requires AWS Neuron NKI SDK (Linux x86_64)")
-def test_nki_simulate_trn2_mxfp4_gemm() -> None:
-    """Real `nki.simulate` test for Trainium2 fused MXFP4 GEMM (runs on Linux x86_64 CI)."""
-    rng = np.random.default_rng(77)
-    x = rng.normal(0.0, 0.25, size=(128, 128)).astype(np.float32)
-    w_mx = quantize_to_mxfp4(rng.normal(0.0, 0.25, size=(128, 256)).astype(np.float32))
+@pytest.mark.parametrize(
+    ("compute_dtype", "dequant_mode", "allocator_mode", "rtol", "atol"),
+    [
+        ("bf16", DequantMode.LUT256_GATHER, AllocatorMode.COLORING, 2e-2, 2e-2),
+        ("bf16", DequantMode.SCALAR_ALU_U32, AllocatorMode.LINEAR, 2e-2, 2e-2),
+        ("fp8", DequantMode.LUT256_GATHER, AllocatorMode.COLORING, 8e-2, 5e-2),
+        ("fp8", DequantMode.SCALAR_ALU_U32, AllocatorMode.LINEAR, 8e-2, 5e-2),
+    ],
+)
+def test_nki_simulate_trn2_mxfp4_gemm(
+    require_nki_sim: None,
+    compute_dtype: str,
+    dequant_mode: DequantMode,
+    allocator_mode: AllocatorMode,
+    rtol: float,
+    atol: float,
+) -> None:
+    """Real `nki.simulate` parity for Trainium2 MXFP4 GEMM across BF16, FP8 double_row, LUT256, and ALU."""
+    del require_nki_sim
+    kernel = get_trn2_mxfp4_nki_kernel(allocator_mode)
+    assert is_nki_kernel_instance(kernel)
 
+    # K=256 exercises multi-K-tile PSUM accumulation in BF16 (2x128) and full 256 double_row in FP8
+    rng = np.random.default_rng(77)
+    x = rng.normal(0.0, 0.25, size=(64, 256)).astype(np.float32)
+    w_mx = quantize_to_mxfp4(rng.normal(0.0, 0.25, size=(256, 256)).astype(np.float32))
+
+    dtype_lit = "fp8" if compute_dtype == "fp8" else "bf16"
     sim_out = simulate_trn2_mxfp4_gemm(
         x,
         w_mx.packed,
         w_mx.scales,
-        compute_dtype="bf16",
-        dequant_mode=DequantMode.LUT256_GATHER,
-        allocator_mode=AllocatorMode.COLORING,
+        compute_dtype=dtype_lit,
+        dequant_mode=dequant_mode,
+        allocator_mode=allocator_mode,
     )
-    ref_out = reference_mxfp4_moe_gemm(x, w_mx.packed, w_mx.scales, compute_dtype="bf16")
-    np.testing.assert_allclose(sim_out, ref_out, rtol=2e-2, atol=2e-2)
+    ref_out = reference_mxfp4_moe_gemm(
+        x,
+        w_mx.packed,
+        w_mx.scales,
+        compute_dtype=dtype_lit,
+        dequant_mode=dequant_mode,
+    )
+    assert sim_out.shape == ref_out.shape
+    np.testing.assert_allclose(sim_out, ref_out, rtol=rtol, atol=atol)
+    rel_l2 = float(np.linalg.norm(sim_out - ref_out) / max(float(np.linalg.norm(ref_out)), 1e-8))
+    assert rel_l2 < (0.04 if dtype_lit == "fp8" else 0.01)

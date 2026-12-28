@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
+import os
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -41,6 +42,20 @@ def is_nki_sdk_available() -> bool:
         return False
 
 
+def is_nki_simulator_env_enabled() -> bool:
+    """Return True iff `NKI_SIMULATOR` environment variable is explicitly truthy."""
+    return os.environ.get("NKI_SIMULATOR", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def is_nki_kernel_instance(kernel_obj: object) -> bool:
+    """Return True iff `kernel_obj` is a genuine `@nki.jit` `nki.Kernel` instance."""
+    if not is_nki_sdk_available():
+        return False
+    nki_mod = importlib.import_module("nki")
+    kernel_cls = getattr(nki_mod, "Kernel", None)
+    return kernel_cls is not None and isinstance(kernel_obj, kernel_cls)
+
+
 def is_nkilib_available() -> bool:
     """Return True iff Apache-2.0 `nkilib` (bundled in neuronx-cc) is importable."""
     spec = importlib.util.find_spec("nkilib")
@@ -62,25 +77,30 @@ def build_compile_config(
     if is_nki_sdk_available():
         compiler_mod = importlib.import_module("nki.compiler")
         allocation_enum = getattr(compiler_mod, "Allocation", None)
+        alloc_mode_enum = getattr(compiler_mod, "AllocationMode", None)
         compile_cfg_cls = getattr(compiler_mod, "CompileConfig", None)
         if allocation_enum is not None and compile_cfg_cls is not None:
-            alloc_map: dict[AllocatorMode, Any] = {
-                AllocatorMode.LINEAR: getattr(allocation_enum, "LINEAR", "linear"),
-                AllocatorMode.COLORING: getattr(allocation_enum, "COLORING", "coloring"),
-                AllocatorMode.RING: getattr(
-                    allocation_enum, "RING", getattr(allocation_enum, "COLORING", "ring")
-                ),
-                AllocatorMode.FAST: getattr(
-                    allocation_enum, "FAST", getattr(allocation_enum, "LINEAR", "fast")
-                ),
-            }
-            return compile_cfg_cls(allocation=alloc_map[allocator_mode])
+            if allocator_mode == AllocatorMode.LINEAR:
+                return compile_cfg_cls(allocation=allocation_enum.LINEAR)
+            if allocator_mode == AllocatorMode.COLORING:
+                return compile_cfg_cls(allocation=allocation_enum.COLORING)
+            if allocator_mode == AllocatorMode.RING and alloc_mode_enum is not None:
+                return compile_cfg_cls(
+                    allocation=allocation_enum.LINEAR,
+                    experimental_allocation_mode=alloc_mode_enum.RING,
+                )
+            if allocator_mode == AllocatorMode.FAST and alloc_mode_enum is not None:
+                return compile_cfg_cls(
+                    allocation=allocation_enum.LINEAR,
+                    experimental_allocation_mode=alloc_mode_enum.FAST,
+                )
+            return compile_cfg_cls(allocation=allocation_enum.LINEAR)
 
     flag_map = {
         AllocatorMode.LINEAR: ("--allocation=linear",),
         AllocatorMode.COLORING: ("--allocation=coloring",),
-        AllocatorMode.RING: ("--allocation=ring",),
-        AllocatorMode.FAST: ("--allocation=fast",),
+        AllocatorMode.RING: ("--allocation=linear", "--nisa-allocation-mode=ring"),
+        AllocatorMode.FAST: ("--allocation=linear", "--nisa-allocation-mode=fast"),
     }
     return CompileConfigSpec(
         allocator_mode=allocator_mode,

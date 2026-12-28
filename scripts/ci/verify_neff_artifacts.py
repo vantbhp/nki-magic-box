@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Verify compiled trn2 .neff artifact manifest integrity, SHA-256 digests, and 0 B SBUF spill."""
+"""Verify compiled trn2 real `@nki.jit` .neff manifest integrity, MLIR dumps, CompileConfig, and SBUF spill."""
 
 from __future__ import annotations
 
@@ -23,6 +23,20 @@ VALID_NEFF_MAGICS = (
     b"\x1f\x8b",
     b"\x28\xb5\x2f\xfd",
 )
+
+REQUIRED_KERNEL_MODULES: frozenset[str] = frozenset(
+    {
+        "nki_box.kernels.mxfp4.trn2_fused_moe_gemm",
+        "nki_box.kernels.norm_quant.fused_rmsnorm_quant",
+        "nki_box.kernels.attn.flash_attn_gqa_split_kv",
+        "nki_box.kernels.ssm.linear_ssm_decode",
+    }
+)
+
+EXPECTED_COMPILE_MODE: dict[str, str] = {
+    "linear": "enable-alloc=linear",
+    "coloring": "enable-alloc=legacy",
+}
 
 
 def is_valid_neff_binary(neff_path: Path) -> bool:
@@ -56,12 +70,19 @@ def verify_manifest(
     except json.JSONDecodeError as exc:
         return 0, [f"Invalid JSON in manifest {manifest_path}: {exc}"]
 
+    if raw.get("compilation_pipeline") != "nki_real_jit_to_mlir_bir_neff":
+        return 0, [
+            f"Manifest compilation_pipeline must be 'nki_real_jit_to_mlir_bir_neff', "
+            f"got {raw.get('compilation_pipeline')!r}"
+        ]
+
     artifacts = raw.get("artifacts")
     if not isinstance(artifacts, list) or not artifacts:
         return 0, ["Manifest contains zero compiled artifacts."]
 
     errors: list[str] = []
     seen_allocators: set[str] = set()
+    seen_modules: set[str] = set()
 
     for idx, entry in enumerate(artifacts):
         if not isinstance(entry, dict):
@@ -69,13 +90,39 @@ def verify_manifest(
             continue
 
         kernel_id = str(entry.get("kernel_id", f"idx_{idx}"))
+        kernel_source = str(entry.get("kernel_source", ""))
         allocator = str(entry.get("allocator", "unknown"))
         status = str(entry.get("status", "unknown"))
         if status != "compiled":
             errors.append(f"{kernel_id}[{allocator}]: compile status is '{status}'")
             continue
 
+        if not kernel_source.startswith("nki_box.kernels."):
+            errors.append(
+                f"{kernel_id}[{allocator}]: kernel_source '{kernel_source}' is not a real "
+                "src/nki_box/kernels/ module"
+            )
+        else:
+            seen_modules.add(kernel_source.split(":", 1)[0])
+
         seen_allocators.add(allocator)
+
+        # Verify CompileConfig allocator option genuinely propagated into NKI compile_mode
+        expected_mode = EXPECTED_COMPILE_MODE.get(allocator)
+        actual_mode = entry.get("compile_mode")
+        if expected_mode is not None and actual_mode != expected_mode:
+            errors.append(
+                f"{kernel_id}[{allocator}]: expected CompileConfig mode '{expected_mode}', "
+                f"got '{actual_mode}'"
+            )
+
+        # Verify real NKI MLIR dump was produced
+        mlir_path = Path(str(entry.get("mlir_path", "")))
+        if not mlir_path.is_file() or mlir_path.stat().st_size <= 0:
+            errors.append(
+                f"{kernel_id}[{allocator}]: missing or empty NKI MLIR dump at {mlir_path}"
+            )
+
         neff_path = Path(str(entry.get("neff_path", "")))
         if not neff_path.is_file():
             errors.append(f"{kernel_id}[{allocator}]: missing .neff artifact at {neff_path}")
@@ -100,10 +147,15 @@ def verify_manifest(
                 f"(manifest={expected_sha[:12]}, actual={actual_sha[:12]})"
             )
 
-        spill_bytes = int(entry.get("sbuf_spill_bytes", -1))
-        if spill_bytes < 0 or spill_bytes > max_sbuf_spill_bytes:
+        raw_spill = entry.get("sbuf_spill_bytes")
+        if not isinstance(raw_spill, int) or isinstance(raw_spill, bool):
             errors.append(
-                f"{kernel_id}[{allocator}]: SBUF spill {spill_bytes} B exceeds "
+                f"{kernel_id}[{allocator}]: sbuf_spill_bytes missing or unmeasured "
+                f"(value={raw_spill!r}, evidence={entry.get('sbuf_spill_evidence')!r})"
+            )
+        elif raw_spill < 0 or raw_spill > max_sbuf_spill_bytes:
+            errors.append(
+                f"{kernel_id}[{allocator}]: SBUF spill {raw_spill} B exceeds "
                 f"budget {max_sbuf_spill_bytes} B"
             )
 
@@ -113,11 +165,17 @@ def verify_manifest(
             f"Missing compiled artifacts for required allocators: {sorted(missing_allocators)}"
         )
 
+    missing_modules = REQUIRED_KERNEL_MODULES - seen_modules
+    if missing_modules:
+        errors.append(
+            f"Missing compiled artifacts for required real NKI kernel modules: {sorted(missing_modules)}"
+        )
+
     return len(artifacts), errors
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Audit compiled trn2 .neff manifest artifacts.")
+    parser = argparse.ArgumentParser(description="Audit compiled trn2 real NKI .neff manifest.")
     parser.add_argument(
         "--manifest",
         type=Path,
