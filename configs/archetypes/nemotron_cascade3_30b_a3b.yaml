@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: Apache-2.0
+# HuggingFace #9 Trending (Dec 28, 2026): nvidia/Nemotron-Labs-Cascade-3-30B-A3B
+# 52L Hybrid Mamba-2 + Attention + 128 Routed MoE (Top-6) + 1 Shared Expert, 1M context.
+id: nemotron_cascade3_30b_a3b
+archetype: hybrid_linear_ssm
+match_hf:
+  model_types: [nemotron_h]
+  architectures_regex: ".*NemotronH.*"
+quantization:
+  default: fp8_e4m3
+  block_size: 128
+  scale_dtype: fp32
+  nibble_order: low_first
+  kv_cache_dtype: fp8_e4m3
+structure:
+  attention_variant: mamba2
+  moe_routing: topk_softmax
+  shared_expert_mode: parallel_add
+  norm: rmsnorm
+  activation: relu2
+  rope: standard
+  experimental_track: true
+weights:
+  embed: backbone.embeddings.weight
+  final_norm: backbone.norm_f.weight
+  lm_head: lm_head.weight
+  layer_prefix: backbone.layers.{i}
+  tensors:
+    input_norm: norm.weight
+    mixer_in: mixer.in_proj
+    mixer_out: mixer.out_proj
+    router: mixer.gate.weight
+    expert_up_proj: mixer.experts.{e}.up_proj
+    expert_down_proj: mixer.experts.{e}.down_proj
+    shared_up_proj: mixer.shared_experts.up_proj
+    shared_down_proj: mixer.shared_experts.down_proj
+  quant_suffixes:
+    packed: .weight
+    scale: .weight_scale_inv
+    fallback_raw: .weight

@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: Apache-2.0
+id: qwen35_deltanet
+archetype: hybrid_linear_ssm
+match_hf:
+  model_types: [qwen3_5, qwen35, deltanet, gated_deltanet]
+  architectures_regex: "(Qwen3_?5|GatedDeltaNet).*"
+quantization:
+  default: bf16
+  block_size: 32
+  scale_dtype: none
+  nibble_order: low_first
+  kv_cache_dtype: fp8_e4m3
+structure:
+  attention_variant: linear_deltanet
+  moe_routing: none
+  shared_expert_mode: none
+  norm: rmsnorm
+  activation: silu_glu
+  rope: standard
+  experimental_track: true
+weights:
+  embed: model.embed_tokens.weight
+  final_norm: model.norm.weight
+  lm_head: lm_head.weight
+  layer_prefix: model.layers.{i}
+  tensors:
+    input_norm: input_layernorm.weight
+    post_norm: post_attention_layernorm.weight
+    deltanet_qkv:
+      - linear_attn.q_proj
+      - linear_attn.k_proj
+      - linear_attn.v_proj
+    deltanet_ab:
+      - linear_attn.a_proj
+      - linear_attn.b_proj
+    deltanet_out: linear_attn.o_proj
+    anchor_q_proj: self_attn.q_proj
+    anchor_k_proj: self_attn.k_proj
+    anchor_v_proj: self_attn.v_proj
+    anchor_o_proj: self_attn.o_proj
+    gate_proj: mlp.gate_proj
+    up_proj: mlp.up_proj
+    down_proj: mlp.down_proj

@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: Apache-2.0
+[Unit]
+Description=Hard 4h00m Spot Session Kill-Switch Timer (NKI Magic Box Gate 2 Cost Guard)
+
+[Timer]
+OnBootSec=4h00m
+AccuracySec=5s
+Unit=nki-max-runtime.service
+
+[Install]
+WantedBy=timers.target

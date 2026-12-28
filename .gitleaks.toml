@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: Apache-2.0
+title = "NKI Magic Box Gitleaks Config"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Allow placeholder values in .env.example and synthetic test fixtures"
+paths = [
+  '''^\.env\.example$''',
+  '''^tests/.*''',
+  '''^benchmarks/reference_baselines\.json$''',
+]
+regexes = [
+  '''replace-with-[a-z0-9-]+''',
+  '''0{40}''',
+]

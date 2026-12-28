@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: Apache-2.0
+# HuggingFace #4 Trending (Dec 28, 2026): mistralai/NemoChonk-Nano-95B-A7B-Preview
+# 72L Sparse MoE (dim=3072, 16Q/1KV, head_dim=256, DSA topk=2048 FP8 indexer + FP8 KV) + Vision.
+id: nemochonk_nano_95b_a7b
+archetype: sparse_moe
+match_hf:
+  model_types: [nemochonk, mistral_moe_dsa]
+  architectures_regex: ".*NemoChonk.*"
+quantization:
+  default: fp8_e4m3
+  block_size: 128
+  scale_dtype: fp32
+  nibble_order: low_first
+  kv_cache_dtype: fp8_e4m3
+structure:
+  attention_variant: gqa
+  moe_routing: topk_softmax
+  shared_expert_mode: parallel_add
+  norm: rmsnorm
+  activation: silu_glu
+  rope: standard
+  multimodal_modalities: [vision]
+weights:
+  embed: tok_embeddings.weight
+  final_norm: norm.weight
+  lm_head: output.weight
+  layer_prefix: layers.{i}
+  tensors:
+    input_norm: attention_norm.weight
+    post_norm: ffn_norm.weight
+    q_proj: attention.wq
+    k_proj: attention.wk
+    v_proj: attention.wv
+    o_proj: attention.wo
+    router: feed_forward.gate.weight
+    expert_gate_proj: feed_forward.experts.{e}.w1
+    expert_up_proj: feed_forward.experts.{e}.w3
+    expert_down_proj: feed_forward.experts.{e}.w2
+  quant_suffixes:
+    packed: .weight
+    scale: .weight_scale_inv
+    fallback_raw: .weight

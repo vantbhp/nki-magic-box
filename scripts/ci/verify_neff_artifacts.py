@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Verify compiled trn2 .neff artifact manifest integrity, SHA-256 digests, and 0 B SBUF spill."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+VALID_NEFF_MAGICS = (b"\x7fELF", b"NEFF", b"PK\x03\x04", b"\x1f\x8b")
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def verify_manifest(
+    manifest_path: Path,
+    max_sbuf_spill_bytes: int,
+    required_allocators: set[str],
+) -> tuple[int, list[str]]:
+    if not manifest_path.is_file():
+        return 0, [f"Manifest file not found: {manifest_path}"]
+
+    try:
+        raw: dict[str, Any] = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        return 0, [f"Invalid JSON in manifest {manifest_path}: {exc}"]
+
+    artifacts = raw.get("artifacts")
+    if not isinstance(artifacts, list) or not artifacts:
+        return 0, ["Manifest contains zero compiled artifacts."]
+
+    errors: list[str] = []
+    seen_allocators: set[str] = set()
+
+    for idx, entry in enumerate(artifacts):
+        if not isinstance(entry, dict):
+            errors.append(f"Artifact #{idx} is not an object.")
+            continue
+
+        kernel_id = str(entry.get("kernel_id", f"idx_{idx}"))
+        allocator = str(entry.get("allocator", "unknown"))
+        status = str(entry.get("status", "unknown"))
+        if status != "compiled":
+            errors.append(f"{kernel_id}[{allocator}]: compile status is '{status}'")
+            continue
+
+        seen_allocators.add(allocator)
+        neff_path = Path(str(entry.get("neff_path", "")))
+        if not neff_path.is_file():
+            errors.append(f"{kernel_id}[{allocator}]: missing .neff artifact at {neff_path}")
+            continue
+
+        actual_size = neff_path.stat().st_size
+        if actual_size <= 0:
+            errors.append(f"{kernel_id}[{allocator}]: empty 0-byte .neff artifact")
+            continue
+
+        header = neff_path.read_bytes()[:4]
+        if not any(header.startswith(magic) for magic in VALID_NEFF_MAGICS):
+            errors.append(
+                f"{kernel_id}[{allocator}]: unrecognized .neff magic bytes {header!r}"
+            )
+
+        expected_sha = str(entry.get("sha256", ""))
+        actual_sha = sha256_file(neff_path)
+        if not expected_sha or actual_sha != expected_sha:
+            errors.append(
+                f"{kernel_id}[{allocator}]: SHA-256 mismatch "
+                f"(manifest={expected_sha[:12]}, actual={actual_sha[:12]})"
+            )
+
+        spill_bytes = int(entry.get("sbuf_spill_bytes", -1))
+        if spill_bytes < 0 or spill_bytes > max_sbuf_spill_bytes:
+            errors.append(
+                f"{kernel_id}[{allocator}]: SBUF spill {spill_bytes} B exceeds "
+                f"budget {max_sbuf_spill_bytes} B"
+            )
+
+    missing_allocators = required_allocators - seen_allocators
+    if missing_allocators:
+        errors.append(
+            f"Missing compiled artifacts for required allocators: {sorted(missing_allocators)}"
+        )
+
+    return len(artifacts), errors
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Audit compiled trn2 .neff manifest artifacts.")
+    parser.add_argument(
+        "--manifest",
+        type=Path,
+        default=Path("build/neff/manifest.json"),
+        help="Path to manifest.json emitted by compile_trn2_microkernels.py.",
+    )
+    parser.add_argument(
+        "--max-sbuf-spill-bytes",
+        type=int,
+        default=0,
+        help="Maximum permitted SBUF spill in bytes (default: 0).",
+    )
+    parser.add_argument(
+        "--required-allocators",
+        default="linear,coloring",
+        help="Comma-separated allocators that must have passing artifacts.",
+    )
+    args = parser.parse_args(argv)
+
+    req_allocs = {a.strip() for a in args.required_allocators.split(",") if a.strip()}
+    count, errors = verify_manifest(args.manifest, args.max_sbuf_spill_bytes, req_allocs)
+
+    print(
+        f"[verify_neff_artifacts] manifest={args.manifest} "
+        f"artifacts={count} violations={len(errors)}"
+    )
+    if errors:
+        for err in errors:
+            print(f"  ERROR: {err}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

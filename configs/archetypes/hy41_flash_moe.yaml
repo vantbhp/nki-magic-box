@@ -1,0 +1,45 @@
+# SPDX-License-Identifier: Apache-2.0
+# HuggingFace #10 Trending (Dec 28, 2026): tencent/Hy4.1-flash
+# 42L Sparse MoE (512 routed Top-16 + 1 shared, kv_lora_rank=512, 12 DSA + 30 sliding) + Vision.
+id: hy41_flash_moe
+archetype: sparse_moe
+match_hf:
+  model_types: [hy_v4_flash]
+  architectures_regex: ".*HYV4Flash.*"
+quantization:
+  default: fp8_e4m3
+  block_size: 128
+  scale_dtype: fp32
+  nibble_order: low_first
+  kv_cache_dtype: fp8_e4m3
+structure:
+  attention_variant: mla
+  moe_routing: topk_softmax
+  shared_expert_mode: parallel_add
+  norm: rmsnorm
+  activation: silu_glu
+  rope: yarn
+  multimodal_modalities: [vision]
+weights:
+  embed: model.embed_tokens.weight
+  final_norm: model.norm.weight
+  lm_head: lm_head.weight
+  layer_prefix: model.layers.{i}
+  tensors:
+    input_norm: input_layernorm.weight
+    post_norm: post_attention_layernorm.weight
+    q_proj: self_attn.q_proj
+    kv_a_proj: self_attn.kv_a_proj_with_mqa
+    kv_b_proj: self_attn.kv_b_proj
+    o_proj: self_attn.o_proj
+    router: mlp.gate.weight
+    expert_gate_proj: mlp.experts.{e}.gate_proj
+    expert_up_proj: mlp.experts.{e}.up_proj
+    expert_down_proj: mlp.experts.{e}.down_proj
+    shared_gate_proj: mlp.shared_mlp.gate_proj
+    shared_up_proj: mlp.shared_mlp.up_proj
+    shared_down_proj: mlp.shared_mlp.down_proj
+  quant_suffixes:
+    packed: .weight
+    scale: .weight_scale_inv
+    fallback_raw: .weight

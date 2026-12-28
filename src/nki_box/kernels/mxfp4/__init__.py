@@ -1,0 +1,66 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Primitive #1: OCP MXFP4 (E2M1 + E8M0) bit-exact codecs, Trainium2 LUT256 GEMM, and Trainium3 HW MX."""
+
+from nki_box.kernels.mxfp4.format_ocp import (
+    E2M1_LUT16,
+    E8M0_EXPONENT_BIAS,
+    E8M0_NAN_CODE,
+    OCP_MXFP4_BLOCK_SIZE,
+    Lut256Tables,
+    MXFP4Tensor,
+    build_lut256_tables,
+    decode_e2m1_nibble,
+    decode_e8m0_scale,
+    dequantize_mxfp4,
+    encode_e2m1_rne,
+    pack_mxfp4_adjacent,
+    pack_mxfp4_npair,
+    quantize_to_mxfp4,
+    unpack_mxfp4_adjacent,
+    unpack_mxfp4_npair,
+)
+from nki_box.kernels.mxfp4.trn2_fused_moe_gemm import (
+    BufferFootprint,
+    SbufBudgetReport,
+    dequantize_mxfp4_scalar_alu,
+    reference_mxfp4_moe_gemm,
+    reference_mxfp4_swiglu_expert,
+    sbuf_budget_report,
+    simulate_trn2_mxfp4_gemm,
+    trn2_mxfp4_fused_gemm_nki,
+)
+from nki_box.kernels.mxfp4.trn3_mx_matmul import (
+    reference_trn3_mx_matmul,
+    supports_trn3_hw_mx,
+    trn3_mxfp4_hw_matmul_nki,
+)
+
+__all__ = [
+    "BufferFootprint",
+    "E2M1_LUT16",
+    "E8M0_EXPONENT_BIAS",
+    "E8M0_NAN_CODE",
+    "Lut256Tables",
+    "MXFP4Tensor",
+    "OCP_MXFP4_BLOCK_SIZE",
+    "SbufBudgetReport",
+    "build_lut256_tables",
+    "decode_e2m1_nibble",
+    "decode_e8m0_scale",
+    "dequantize_mxfp4",
+    "dequantize_mxfp4_scalar_alu",
+    "encode_e2m1_rne",
+    "pack_mxfp4_adjacent",
+    "pack_mxfp4_npair",
+    "quantize_to_mxfp4",
+    "reference_mxfp4_moe_gemm",
+    "reference_mxfp4_swiglu_expert",
+    "reference_trn3_mx_matmul",
+    "sbuf_budget_report",
+    "simulate_trn2_mxfp4_gemm",
+    "supports_trn3_hw_mx",
+    "trn2_mxfp4_fused_gemm_nki",
+    "trn3_mxfp4_hw_matmul_nki",
+    "unpack_mxfp4_adjacent",
+    "unpack_mxfp4_npair",
+]

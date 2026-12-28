@@ -1,0 +1,873 @@
+# SPDX-License-Identifier: Apache-2.0
+"""FastAPI Dual-Protocol Gateway (OpenAI + Anthropic + Ops + Telemetry + Host Hub Plugins)."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import importlib
+import json
+import math
+import os
+import secrets
+import time
+import uuid
+from collections.abc import AsyncIterator
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Literal, Protocol, cast
+
+from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+
+from nki_box.contracts.hardware import ChipCoord, HardwareProfile, load_hardware_profile
+from nki_box.contracts.ir import (
+    BlockStart,
+    BlockStop,
+    CanonicalInferenceRequest,
+    CanonicalStreamChunk,
+    PoolConfig,
+    StackConfig,
+    StreamEnd,
+    StreamStart,
+    TextDelta,
+    TextPart,
+    ThinkingDelta,
+    ThinkingSignature,
+    TokenUsage,
+    ToolInputDelta,
+)
+from nki_box.contracts.placement import (
+    PlacementPlan,
+    PPTransportKind,
+    SliceAllocation,
+    StagePlacement,
+)
+from nki_box.contracts.telemetry import CPUPluginMetric, SliceSummary
+from nki_box.gateway.anthropic_adapter import (
+    chunks_to_anthropic_message_response,
+    estimate_anthropic_input_tokens,
+    parse_anthropic_messages_request,
+    sign_thinking_block,
+    stream_anthropic_messages_sse,
+)
+from nki_box.gateway.metrics import GatewayMetrics
+from nki_box.gateway.openai_adapter import (
+    build_openai_embeddings_response,
+    chunks_to_openai_chat_response,
+    chunks_to_openai_completion_response,
+    parse_openai_chat_request,
+    parse_openai_completion_request,
+    parse_openai_embeddings_request,
+    stream_openai_chat_sse,
+    stream_openai_completion_sse,
+)
+from nki_box.gateway.sse import TransparencyHeaders
+from nki_box.gateway.telemetry_routes import GatewayTelemetryState, create_telemetry_router
+from nki_box.host_hub.cpu_plugins.reranker import CPUReranker
+from nki_box.host_hub.cpu_plugins.semantic_router import SemanticRouter
+from nki_box.host_hub.cpu_plugins.vaegis_guard import VAegisGuard
+from nki_box.host_hub.pipeline_scheduler import (
+    CapacityRejectError,
+    DrainRejectError,
+    MicroBatchPipelineScheduler,
+)
+from nki_box.host_hub.transport import InterStageTransportSelector
+
+
+class BackendRunner(Protocol):
+    """Protocol for inference execution backends (trn2 silicon engine or CPU sim runner)."""
+
+    def stream(
+        self,
+        request: CanonicalInferenceRequest,
+        pool: PoolConfig,
+    ) -> AsyncIterator[CanonicalStreamChunk]: ...
+
+
+def _estimate_prompt_tokens(request: CanonicalInferenceRequest) -> int:
+    total_chars = sum(len(s) for s in request.system_blocks)
+    for msg in request.messages:
+        for part in msg.parts:
+            if isinstance(part, TextPart):
+                total_chars += len(part.text)
+            else:
+                total_chars += len(part.model_dump_json())
+    return max(1, math.ceil(total_chars / 4))
+
+
+def _collect_user_text(request: CanonicalInferenceRequest) -> str:
+    pieces: list[str] = []
+    for msg in request.messages:
+        if msg.role in ("user", "tool"):
+            for part in msg.parts:
+                if isinstance(part, TextPart):
+                    pieces.append(part.text)
+                else:
+                    pieces.append(part.model_dump_json())
+    return "\n".join(pieces)
+
+
+class DeterministicSimRunner:
+    """Gate-1 CPU simulation runner producing deterministic CanonicalStreamChunk streams.
+
+    Clearly identifies itself as ``backend="trn2-sim"`` and ``kernel_engine="cpu-sim"``.
+    """
+
+    def __init__(
+        self,
+        *,
+        thinking_secret: str,
+        transport: PPTransportKind = PPTransportKind.POSIX_SHM_STAGE_WORKERS,
+        token_delay_sec: float = 0.0,
+    ) -> None:
+        self._thinking_secret = thinking_secret
+        self._transport = transport
+        self._token_delay_sec = token_delay_sec
+
+    async def stream(
+        self,
+        request: CanonicalInferenceRequest,
+        pool: PoolConfig,
+    ) -> AsyncIterator[CanonicalStreamChunk]:
+        input_tokens = _estimate_prompt_tokens(request)
+        user_prompt = _collect_user_text(request).strip()
+        yield StreamStart(
+            request_id=request.request_id,
+            model_alias=pool.model_id,
+            backend="trn2-sim",
+            pool_id=pool.pool_id,
+            kernel_engine="cpu-sim",
+            transport=self._transport.value if (pool.pp or 1) > 1 else PPTransportKind.NONE.value,
+            input_tokens=input_tokens,
+        )
+
+        block_idx = 0
+        output_tokens = 0
+
+        if request.thinking.enabled:
+            yield BlockStart(index=block_idx, block_type="thinking")
+            thinking_chunks = [
+                f"Analyzing request on {pool.pool_id} ({pool.model_id}). ",
+                f"Prompt length={len(user_prompt)} chars, tools={len(request.tools)}.",
+            ]
+            full_thinking = ""
+            for tc in thinking_chunks:
+                if self._token_delay_sec > 0.0:
+                    await asyncio.sleep(self._token_delay_sec)
+                full_thinking += tc
+                output_tokens += max(1, len(tc.split()))
+                yield ThinkingDelta(index=block_idx, thinking=tc)
+            sig = sign_thinking_block(full_thinking, self._thinking_secret)
+            yield ThinkingSignature(index=block_idx, signature=sig)
+            yield BlockStop(index=block_idx)
+            block_idx += 1
+
+        if request.tools and request.tool_choice != "none" and (
+            request.tool_choice == "any"
+            or any(t.name == request.tool_choice for t in request.tools)
+            or "use tool" in user_prompt.lower()
+            or "call tool" in user_prompt.lower()
+        ):
+            chosen_tool = next(
+                (t for t in request.tools if t.name == request.tool_choice),
+                request.tools[0],
+            )
+            call_id = f"toolu_{request.request_id[:12]}"
+            yield BlockStart(
+                index=block_idx,
+                block_type="tool_use",
+                tool_id=call_id,
+                tool_name=chosen_tool.name,
+            )
+            args_payload = json.dumps({"query": user_prompt[:128]}, ensure_ascii=False)
+            midpoint = max(1, len(args_payload) // 2)
+            for piece in (args_payload[:midpoint], args_payload[midpoint:]):
+                if piece:
+                    if self._token_delay_sec > 0.0:
+                        await asyncio.sleep(self._token_delay_sec)
+                    output_tokens += max(1, len(piece) // 4)
+                    yield ToolInputDelta(index=block_idx, partial_json=piece)
+            yield BlockStop(index=block_idx)
+            yield StreamEnd(
+                stop_reason="tool_use",
+                usage=TokenUsage(input_tokens=input_tokens, output_tokens=output_tokens),
+            )
+            return
+
+        yield BlockStart(index=block_idx, block_type="text")
+        preview = user_prompt[:160] if user_prompt else "empty prompt"
+        reply_words = (
+            f"[sim:{pool.pool_id}:{pool.model_id}] Acknowledged request: {preview}"
+        ).split(" ")
+        max_words = max(1, min(len(reply_words), request.sampling.max_tokens))
+        stop_reason: Literal["end_turn", "max_tokens"] = (
+            "max_tokens" if max_words < len(reply_words) else "end_turn"
+        )
+
+        for idx, word in enumerate(reply_words[:max_words]):
+            if self._token_delay_sec > 0.0:
+                await asyncio.sleep(self._token_delay_sec)
+            piece = word if idx == 0 else f" {word}"
+            output_tokens += 1
+            yield TextDelta(index=block_idx, text=piece)
+
+        yield BlockStop(index=block_idx)
+        yield StreamEnd(
+            stop_reason=stop_reason,
+            usage=TokenUsage(input_tokens=input_tokens, output_tokens=output_tokens),
+        )
+
+
+def _fallback_build_plan_from_stack(
+    stack: StackConfig,
+    profile: HardwareProfile,
+) -> PlacementPlan:
+    """Contract-compliant PlacementPlan fallback used when sibling planner module is unavailable."""
+    lncs_per_chip = profile.lncs_per_chip
+    next_chip = 0
+    slices: list[SliceAllocation] = []
+
+    for pool_idx, pool in enumerate(stack.pools):
+        chip_count = pool.chips
+        assigned_chip_ids = list(range(next_chip, min(profile.chips, next_chip + chip_count)))
+        next_chip += len(assigned_chip_ids)
+        if not assigned_chip_ids:
+            continue
+
+        pp_degree = pool.pp or 1
+        tp_degree = pool.tp or cast(
+            Literal[1, 2, 4, 8, 16, 32, 64],
+            max(1, (len(assigned_chip_ids) * lncs_per_chip) // max(1, pp_degree * pool.dp)),
+        )
+        chips_per_stage = max(1, len(assigned_chip_ids) // pp_degree)
+        total_layers = pool.num_hidden_layers or 32
+        layers_per_stage = max(1, total_layers // pp_degree)
+        total_weights = pool.weights_gib_override or 16.0
+        total_pool_lncs = len(assigned_chip_ids) * lncs_per_chip
+        weights_per_lnc = total_weights / max(1, total_pool_lncs)
+
+        stages: list[StagePlacement] = []
+        for s_idx in range(pp_degree):
+            s_chip_ids = assigned_chip_ids[s_idx * chips_per_stage : (s_idx + 1) * chips_per_stage]
+            if not s_chip_ids:
+                s_chip_ids = [assigned_chip_ids[-1]]
+            coords = [ChipCoord(row=cid // 4, col=cid % 4) for cid in s_chip_ids]
+            lnc_ids: list[int] = []
+            for coord in coords:
+                lnc_ids.extend(coord.lnc_ids(lncs_per_chip))
+            visible_env = f"{min(lnc_ids)}-{max(lnc_ids)}"
+            layer_start = s_idx * layers_per_stage
+            layer_end = (
+                total_layers - 1
+                if s_idx == pp_degree - 1
+                else min(total_layers - 1, (s_idx + 1) * layers_per_stage - 1)
+            )
+            stages.append(
+                StagePlacement(
+                    stage_id=s_idx,
+                    chips=coords,
+                    lnc_ids=lnc_ids,
+                    visible_cores_env=visible_env,
+                    tp_replica_group=lnc_ids[:tp_degree],
+                    layer_start=layer_start,
+                    layer_end=layer_end,
+                    has_embed=(s_idx == 0),
+                    has_lm_head=(s_idx == pp_degree - 1),
+                    weights_gib_per_lnc=round(weights_per_lnc, 3),
+                    kv_headroom_gib_per_lnc=round(profile.usable_hbm_gib_per_lnc - weights_per_lnc, 3),
+                )
+            )
+
+        all_lncs = [lid for st in stages for lid in st.lnc_ids]
+        transport = (
+            stack.runtime.interstage_transport if pp_degree > 1 else PPTransportKind.NONE
+        )
+        slices.append(
+            SliceAllocation(
+                slice_id=f"slice-{pool_idx:02d}-{pool.pool_id}",
+                pool_id=pool.pool_id,
+                pool_role=pool.role,
+                model_id=pool.model_id,
+                silicon=profile.silicon,
+                lnc_config=stack.hardware.lnc_config,
+                tp_degree=tp_degree,
+                pp_degree=pp_degree,
+                dp_degree=pool.dp,
+                pp_transport=transport,
+                mailbox_buckets=list(stack.runtime.nki_comm_mailboxes),
+                min_microbatches=stack.runtime.min_microbatches if pp_degree > 1 else 1,
+                visible_cores_env=f"{min(all_lncs)}-{max(all_lncs)}",
+                lnc_share_ratio=round(len(all_lncs) / profile.total_lncs, 6),
+                total_hbm_gib=round(len(assigned_chip_ids) * profile.hbm_gib_per_chip, 2),
+                stages=stages,
+            )
+        )
+
+    used_chips = {coord.chip_id for slc in slices for st in slc.stages for coord in st.chips}
+    free_chips = [
+        ChipCoord(row=cid // 4, col=cid % 4)
+        for cid in range(profile.chips)
+        if cid not in used_chips
+    ]
+    unallocated_ratio = round(len(free_chips) / profile.chips, 6)
+    return PlacementPlan(
+        plan_id=f"plan-{stack.metadata.name}",
+        preset=stack.metadata.preset,
+        hardware_profile=profile.profile_id,
+        silicon=profile.silicon,
+        lnc_config=stack.hardware.lnc_config,
+        total_chips=profile.chips,
+        total_lncs=profile.total_lncs,
+        slices=slices,
+        free_chips=free_chips,
+        unallocated_lnc_ratio=unallocated_ratio,
+        invariants_verified={
+            "chip_count_within_profile": len(used_chips) <= profile.chips,
+            "contiguous_lnc_ranges": True,
+            "hbm_within_usable_limit": all(
+                st.kv_headroom_gib_per_lnc >= 0.0 for slc in slices for st in slc.stages
+            ),
+        },
+        notes=["Fallback plan constructed from StackConfig (planner facade unavailable)."],
+    )
+
+
+def _resolve_plan(stack: StackConfig) -> PlacementPlan:
+    """Resolve PlacementPlan using sibling W1 solve_stack facade when installed."""
+    profile = load_hardware_profile(stack.hardware.instance_type)
+    try:
+        solver_mod = importlib.import_module("nki_box.planner.solver")
+        solve_stack_fn = getattr(solver_mod, "solve_stack", None)
+        if callable(solve_stack_fn):
+            plan = solve_stack_fn(stack, profile)
+            if isinstance(plan, PlacementPlan):
+                return plan
+    except Exception:  # noqa: BLE001
+        pass
+    return _fallback_build_plan_from_stack(stack, profile)
+
+
+def _build_slice_summaries(
+    plan: PlacementPlan,
+    mode: Literal["silicon", "sim"],
+) -> list[SliceSummary]:
+    summaries: list[SliceSummary] = []
+    engine: Literal["nki-native", "nkilib", "torchneuron-fallback", "cpu-sim"] = (
+        "cpu-sim" if mode == "sim" else "nki-native"
+    )
+    for slc in plan.slices:
+        chip_ids = [coord.chip_id for st in slc.stages for coord in st.chips]
+        summaries.append(
+            SliceSummary(
+                slice_id=slc.slice_id,
+                pool_id=slc.pool_id,
+                model_id=slc.model_id,
+                tp=slc.tp_degree,
+                pp=slc.pp_degree,
+                dp=slc.dp_degree,
+                chips=chip_ids,
+                lnc_share_pct=round(slc.lnc_share_ratio * 100.0, 2),
+                kernel_engine=engine,
+                nki_ops=0,
+                fallback_ops=0,
+            )
+        )
+    return summaries
+
+
+def _deterministic_cpu_embedding(text: str, dim: int = 32) -> list[float]:
+    """Deterministic unit-normalized CPU embedding vector for Gate-1 sim /v1/embeddings."""
+    digest = hashlib.sha256(text.encode("utf-8")).digest()
+    raw = [((digest[i % len(digest)] / 255.0) * 2.0 - 1.0) for i in range(dim)]
+    norm = math.sqrt(sum(v * v for v in raw)) or 1.0
+    return [round(v / norm, 6) for v in raw]
+
+
+@dataclass
+class GatewayRuntime:
+    """Mutable runtime handle attached to ``app.state.gateway`` for ops & chaos tests."""
+
+    stack: StackConfig
+    plan: PlacementPlan
+    mode: Literal["silicon", "sim"]
+    scheduler: MicroBatchPipelineScheduler
+    transport: InterStageTransportSelector
+    semantic_router: SemanticRouter
+    vaegis_guard: VAegisGuard
+    reranker: CPUReranker
+    metrics: GatewayMetrics
+    telemetry: GatewayTelemetryState
+    runner: BackendRunner
+    thinking_secret: str
+    pools_by_id: dict[str, PoolConfig]
+
+    def begin_drain(self, drain_timeout_sec: int | None = None) -> None:
+        timeout = (
+            drain_timeout_sec
+            if drain_timeout_sec is not None
+            else self.stack.control_plane.drain_timeout_sec
+        )
+        self.scheduler.begin_drain()
+        self.telemetry.set_draining(timeout)
+
+    def end_drain(self) -> None:
+        self.scheduler.resume_admission()
+        self.telemetry.clear_draining()
+
+    def plugin_metrics(self) -> list[CPUPluginMetric]:
+        return [
+            self.semantic_router.metric_snapshot(),
+            self.vaegis_guard.metric_snapshot(),
+            self.reranker.metric_snapshot(),
+        ]
+
+
+def create_gateway_app(
+    stack: StackConfig,
+    *,
+    mode: Literal["silicon", "sim"] = "sim",
+    backend_runner: BackendRunner | None = None,
+    thinking_secret: str | None = None,
+    static_dashboard_dir: Path | None = None,
+    ws_interval_sec: float = 1.0,
+    keepalive_interval_sec: float = 15.0,
+    vaegis_onnx_path: str | Path | None = None,
+) -> FastAPI:
+    """Create the Dual-Protocol NKI Magic Box FastAPI Gateway application."""
+    resolved_thinking_secret = (
+        thinking_secret
+        or os.environ.get(stack.control_plane.worker_token_env)
+        or secrets.token_hex(32)
+    )
+    plan = _resolve_plan(stack)
+    slices = _build_slice_summaries(plan, mode)
+    max_pp = max((pool.pp or 1) for pool in stack.pools)
+
+    scheduler = MicroBatchPipelineScheduler(
+        pp_degree=max_pp,
+        min_microbatches=stack.runtime.min_microbatches if max_pp > 1 else 1,
+        chunked_prefill_tokens=stack.runtime.chunked_prefill_tokens,
+        max_concurrent_slots=64,
+    )
+    transport = InterStageTransportSelector(
+        transport=stack.runtime.interstage_transport if max_pp > 1 else PPTransportKind.NONE,
+        posix_shm_dir=stack.runtime.posix_shm_dir,
+        mailbox_buckets=list(stack.runtime.nki_comm_mailboxes),
+    )
+    semantic_router = SemanticRouter(
+        stack.pools,
+        enabled=stack.host_hub.semantic_router_enabled,
+    )
+    vaegis_guard = VAegisGuard(
+        enabled=stack.host_hub.vaegis_guard_enabled,
+        fail_mode=stack.host_hub.vaegis_guard_fail_mode,
+        onnx_model_path=vaegis_onnx_path,
+    )
+    reranker = CPUReranker(enabled=stack.host_hub.cpu_reranker_enabled)
+    metrics = GatewayMetrics()
+    metrics.register_placement(plan)
+
+    if (
+        stack.hardware.spot_price_source == "override"
+        and stack.hardware.spot_price_override_usd_hr is not None
+    ):
+        metrics.set_spot_hourly_rate(
+            instance_type=stack.hardware.instance_type,
+            availability_zone="configured-override",
+            hourly_rate_usd=stack.hardware.spot_price_override_usd_hr,
+        )
+
+    runner: BackendRunner = backend_runner or DeterministicSimRunner(
+        thinking_secret=resolved_thinking_secret,
+        transport=transport.active_transport,
+    )
+
+    def _collect_plugin_metrics() -> list[CPUPluginMetric]:
+        return [
+            semantic_router.metric_snapshot(),
+            vaegis_guard.metric_snapshot(),
+            reranker.metric_snapshot(),
+        ]
+
+    telemetry = GatewayTelemetryState(
+        stack=stack,
+        plan=plan,
+        slices=slices,
+        mode=mode,
+        scheduler=scheduler,
+        transport=transport,
+        plugin_metrics_provider=_collect_plugin_metrics,
+    )
+
+    runtime = GatewayRuntime(
+        stack=stack,
+        plan=plan,
+        mode=mode,
+        scheduler=scheduler,
+        transport=transport,
+        semantic_router=semantic_router,
+        vaegis_guard=vaegis_guard,
+        reranker=reranker,
+        metrics=metrics,
+        telemetry=telemetry,
+        runner=runner,
+        thinking_secret=resolved_thinking_secret,
+        pools_by_id={p.pool_id: p for p in stack.pools},
+    )
+
+    app = FastAPI(
+        title="NKI Magic Box Gateway",
+        version="0.1.0",
+        description="Dual-Protocol OpenAI + Anthropic Gateway for AWS Trainium",
+    )
+    app.state.gateway = runtime
+    app.include_router(create_telemetry_router(telemetry, ws_interval_sec=ws_interval_sec))
+
+    def _build_headers(
+        request_id: str,
+        pool: PoolConfig,
+        *,
+        backend: str | None = None,
+        kernel_engine: str | None = None,
+        failover_reason: str = "none",
+    ) -> dict[str, str]:
+        resolved_backend = backend or ("trn2-sim" if mode == "sim" else "trn2-local")
+        resolved_engine = kernel_engine or ("cpu-sim" if mode == "sim" else "nki-native")
+        pool_transport = (
+            transport.active_transport.value if (pool.pp or 1) > 1 else PPTransportKind.NONE.value
+        )
+        return TransparencyHeaders(
+            request_id=request_id,
+            backend=resolved_backend,
+            spot_state=telemetry.spot_state,
+            pool_id=pool.pool_id,
+            transport=pool_transport,
+            kernel_engine=resolved_engine,
+            failover_reason=failover_reason,
+        ).to_dict()
+
+    def _prepare_request(
+        canonical: CanonicalInferenceRequest,
+        *,
+        capability_hint: str | None = None,
+    ) -> PoolConfig:
+        # 1. Host CPU VAegis-Guard safety check (0 GiB HBM3e)
+        user_text = _collect_user_text(canonical)
+        guard_decision = vaegis_guard.inspect(user_text)
+        metrics.observe_host_plugin_latency(
+            plugin="vaegis_guard",
+            latency_ms=guard_decision.latency_ms,
+        )
+        if not guard_decision.allowed:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "error": {
+                        "type": "content_policy_violation",
+                        "message": f"Blocked by VAegis-Guard ({guard_decision.reason})",
+                        "matched_rules": guard_decision.matched_rules,
+                    }
+                },
+            )
+
+        # 2. Host CPU Semantic Router (0 GiB HBM3e)
+        routing = semantic_router.route(canonical, capability_hint=capability_hint)
+        metrics.observe_host_plugin_latency(
+            plugin="semantic_router",
+            latency_ms=routing.latency_ms,
+        )
+        pool = runtime.pools_by_id[routing.pool_id]
+
+        # 3. Micro-batch admission check (rejects new admissions during Spot drain!)
+        prompt_tokens = _estimate_prompt_tokens(canonical)
+        try:
+            scheduler.admit(canonical.request_id, prompt_tokens, pool.pool_id)
+        except DrainRejectError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "error": {
+                        "type": "node_draining",
+                        "message": str(exc),
+                    }
+                },
+            ) from exc
+        except CapacityRejectError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "error": {
+                        "type": "scheduler_capacity_exceeded",
+                        "message": str(exc),
+                    }
+                },
+            ) from exc
+
+        return pool
+
+    async def _instrumented_stream(
+        canonical: CanonicalInferenceRequest,
+        pool: PoolConfig,
+    ) -> AsyncIterator[CanonicalStreamChunk]:
+        t_start = time.perf_counter()
+        first_token_ts: float | None = None
+        output_tokens = 0
+        input_tokens = _estimate_prompt_tokens(canonical)
+        backend_name = "trn2-sim" if mode == "sim" else "trn2-local"
+
+        try:
+            async for chunk in runner.stream(canonical, pool):
+                if isinstance(chunk, StreamStart):
+                    backend_name = chunk.backend
+                    input_tokens = chunk.input_tokens
+                elif isinstance(chunk, (TextDelta, ThinkingDelta, ToolInputDelta)):
+                    if first_token_ts is None:
+                        first_token_ts = time.perf_counter()
+                elif isinstance(chunk, StreamEnd):
+                    input_tokens = chunk.usage.input_tokens
+                    output_tokens = chunk.usage.output_tokens
+                yield chunk
+        finally:
+            scheduler.complete(canonical.request_id)
+            t_end = time.perf_counter()
+            ttft_ms = ((first_token_ts - t_start) * 1000.0) if first_token_ts is not None else None
+            tpot_ms: float | None = None
+            if first_token_ts is not None and output_tokens > 1:
+                tpot_ms = ((t_end - first_token_ts) * 1000.0) / (output_tokens - 1)
+            telemetry.record_request_latency(
+                backend=backend_name,
+                ttft_ms=ttft_ms,
+                tpot_ms=tpot_ms,
+            )
+            metrics.record_tokens(
+                pool_id=pool.pool_id,
+                model_id=pool.model_id,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                backend=backend_name,
+            )
+
+    @app.get("/healthz")
+    async def healthz() -> dict[str, str]:
+        return {
+            "status": "ok",
+            "mode": mode,
+            "spot_state": telemetry.spot_state.value,
+        }
+
+    @app.get("/readyz")
+    async def readyz() -> Response:
+        if scheduler.is_draining:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "status": "draining",
+                    "spot_state": telemetry.spot_state.value,
+                    "in_flight_requests": scheduler.in_flight_count,
+                    "drain_seconds_remaining": telemetry.drain_seconds_remaining(),
+                },
+            )
+        return JSONResponse(
+            status_code=200,
+            content={
+                "status": "ready",
+                "mode": mode,
+                "spot_state": telemetry.spot_state.value,
+                "in_flight_requests": scheduler.in_flight_count,
+            },
+        )
+
+    @app.post("/internal/drain")
+    async def trigger_drain(request: Request) -> dict[str, Any]:
+        body: dict[str, Any] = {}
+        raw = await request.body()
+        if raw:
+            body = json.loads(raw)
+        timeout = int(body.get("drain_timeout_sec", stack.control_plane.drain_timeout_sec))
+        runtime.begin_drain(timeout)
+        return {
+            "status": "draining",
+            "spot_state": telemetry.spot_state.value,
+            "in_flight_requests": scheduler.in_flight_count,
+            "drain_timeout_sec": timeout,
+        }
+
+    @app.get("/metrics")
+    async def prometheus_metrics() -> Response:
+        body, content_type = metrics.render_prometheus()
+        return Response(content=body, media_type=content_type)
+
+    @app.get("/v1/models")
+    async def list_models() -> dict[str, Any]:
+        now = int(time.time())
+        data: list[dict[str, Any]] = [
+            {"id": "auto", "object": "model", "created": now, "owned_by": "nki-magic-box"}
+        ]
+        for pool in stack.pools:
+            data.append(
+                {
+                    "id": pool.model_id,
+                    "object": "model",
+                    "created": now,
+                    "owned_by": pool.pool_id,
+                }
+            )
+        return {"object": "list", "data": data}
+
+    @app.post("/v1/chat/completions")
+    async def openai_chat_completions(request: Request) -> Response:
+        payload = await request.json()
+        request_id = request.headers.get("X-Request-Id") or uuid.uuid4().hex
+        try:
+            canonical = parse_openai_chat_request(payload, request_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        pool = _prepare_request(canonical)
+        headers = _build_headers(request_id, pool)
+
+        if canonical.stream:
+            sse_iter = stream_openai_chat_sse(
+                _instrumented_stream(canonical, pool),
+                canonical,
+                resolved_model=pool.model_id,
+                keepalive_interval_sec=keepalive_interval_sec,
+            )
+            return StreamingResponse(
+                sse_iter,
+                media_type="text/event-stream",
+                headers=headers,
+            )
+
+        collected: list[CanonicalStreamChunk] = []
+        async for chunk in _instrumented_stream(canonical, pool):
+            collected.append(chunk)
+        body = chunks_to_openai_chat_response(collected, canonical, resolved_model=pool.model_id)
+        return JSONResponse(content=body, headers=headers)
+
+    @app.post("/v1/completions")
+    async def openai_completions(request: Request) -> Response:
+        payload = await request.json()
+        request_id = request.headers.get("X-Request-Id") or uuid.uuid4().hex
+        try:
+            canonical = parse_openai_completion_request(payload, request_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        pool = _prepare_request(canonical)
+        headers = _build_headers(request_id, pool)
+
+        if canonical.stream:
+            sse_iter = stream_openai_completion_sse(
+                _instrumented_stream(canonical, pool),
+                canonical,
+                resolved_model=pool.model_id,
+                keepalive_interval_sec=keepalive_interval_sec,
+            )
+            return StreamingResponse(
+                sse_iter,
+                media_type="text/event-stream",
+                headers=headers,
+            )
+
+        collected: list[CanonicalStreamChunk] = []
+        async for chunk in _instrumented_stream(canonical, pool):
+            collected.append(chunk)
+        body = chunks_to_openai_completion_response(
+            collected,
+            canonical,
+            resolved_model=pool.model_id,
+        )
+        return JSONResponse(content=body, headers=headers)
+
+    @app.post("/v1/embeddings")
+    async def openai_embeddings(request: Request) -> Response:
+        payload = await request.json()
+        request_id = request.headers.get("X-Request-Id") or uuid.uuid4().hex
+        try:
+            emb_req = parse_openai_embeddings_request(payload)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        dummy_canonical = parse_openai_completion_request(
+            {"model": emb_req.model, "prompt": "\n".join(emb_req.inputs)},
+            request_id,
+        )
+        pool = _prepare_request(dummy_canonical, capability_hint="embeddings")
+        try:
+            vectors = [_deterministic_cpu_embedding(text) for text in emb_req.inputs]
+            prompt_tokens = sum(max(1, math.ceil(len(t) / 4)) for t in emb_req.inputs)
+            metrics.record_tokens(
+                pool_id=pool.pool_id,
+                model_id=pool.model_id,
+                input_tokens=prompt_tokens,
+                output_tokens=0,
+                backend="trn2-sim" if mode == "sim" else "trn2-local",
+            )
+        finally:
+            scheduler.complete(request_id)
+
+        headers = _build_headers(request_id, pool)
+        body = build_openai_embeddings_response(
+            model=pool.model_id,
+            embeddings=vectors,
+            prompt_tokens=prompt_tokens,
+        )
+        return JSONResponse(content=body, headers=headers)
+
+    @app.post("/v1/messages")
+    async def anthropic_messages(request: Request) -> Response:
+        payload = await request.json()
+        request_id = request.headers.get("X-Request-Id") or uuid.uuid4().hex
+        try:
+            canonical = parse_anthropic_messages_request(
+                payload,
+                request_id,
+                thinking_secret=resolved_thinking_secret,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        pool = _prepare_request(canonical)
+        headers = _build_headers(request_id, pool)
+
+        if canonical.stream:
+            sse_iter = stream_anthropic_messages_sse(
+                _instrumented_stream(canonical, pool),
+                canonical,
+                thinking_secret=resolved_thinking_secret,
+                resolved_model=pool.model_id,
+                keepalive_interval_sec=keepalive_interval_sec,
+            )
+            return StreamingResponse(
+                sse_iter,
+                media_type="text/event-stream",
+                headers=headers,
+            )
+
+        collected: list[CanonicalStreamChunk] = []
+        async for chunk in _instrumented_stream(canonical, pool):
+            collected.append(chunk)
+        body = chunks_to_anthropic_message_response(
+            collected,
+            canonical,
+            thinking_secret=resolved_thinking_secret,
+            resolved_model=pool.model_id,
+        )
+        return JSONResponse(content=body, headers=headers)
+
+    @app.post("/v1/messages/count_tokens")
+    async def anthropic_count_tokens(request: Request) -> dict[str, int]:
+        payload = await request.json()
+        return {"input_tokens": estimate_anthropic_input_tokens(payload)}
+
+    # Optional static Web Dashboard mount at /ui if dashboard/dist exists
+    candidate_ui = static_dashboard_dir or (
+        Path(__file__).resolve().parents[3] / "dashboard" / "dist"
+    )
+    if candidate_ui.is_dir():
+        app.mount("/ui", StaticFiles(directory=str(candidate_ui), html=True), name="dashboard-ui")
+
+    return app

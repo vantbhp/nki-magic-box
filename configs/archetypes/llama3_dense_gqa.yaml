@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: Apache-2.0
+id: llama3_dense_gqa
+archetype: dense_gqa
+match_hf:
+  model_types: [llama, mistral, qwen2, qwen3]
+  architectures_regex: "(Llama|Mistral|Qwen[23])ForCausalLM"
+quantization:
+  default: fp8_e4m3
+  block_size: 128
+  scale_dtype: fp32
+  nibble_order: low_first
+  kv_cache_dtype: fp8_e4m3
+structure:
+  attention_variant: gqa
+  moe_routing: none
+  shared_expert_mode: none
+  norm: rmsnorm
+  activation: silu_glu
+  rope: ntk
+weights:
+  embed: model.embed_tokens.weight
+  final_norm: model.norm.weight
+  lm_head: lm_head.weight
+  layer_prefix: model.layers.{i}
+  tensors:
+    input_norm: input_layernorm.weight
+    post_norm: post_attention_layernorm.weight
+    q_proj: self_attn.q_proj
+    k_proj: self_attn.k_proj
+    v_proj: self_attn.v_proj
+    o_proj: self_attn.o_proj
+    gate_proj: mlp.gate_proj
+    up_proj: mlp.up_proj
+    down_proj: mlp.down_proj
+  quant_suffixes:
+    packed: .weight
+    scale: .weight_scale
+    fallback_raw: .weight

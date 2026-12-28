@@ -1,0 +1,82 @@
+# SPDX-License-Identifier: Apache-2.0
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "nki-magic-box"
+version = "0.1.0"
+description = "Universal Adaptive Inference Engine & NKI Kernel Stack for AWS Trainium (trn1/trn2/trn3)"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11,<3.13"
+authors = [{ name = "NKI Magic Box Contributors" }]
+keywords = ["aws-trainium", "nki", "neuron", "mxfp4", "moe", "llm-inference", "trn2"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "License :: OSI Approved :: Apache Software License",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+dependencies = [
+  "pydantic>=2.7.0,<3.0.0",
+  "pyyaml>=6.0.1",
+  "numpy>=1.26.4,<3.0.0",
+  "typer>=0.12.3",
+  "rich>=13.7.1",
+  "fastapi>=0.115.0",
+  "uvicorn>=0.30.6",
+  "httpx>=0.27.2",
+  "prometheus-client>=0.20.0",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.3.0",
+  "pytest-asyncio>=0.24.0",
+  "hypothesis>=6.112.0",
+  "ruff>=0.6.9",
+  "mypy>=1.11.2",
+  "types-PyYAML>=6.0.12",
+]
+onnx = [
+  "onnxruntime>=1.19.0",
+]
+cloud = [
+  "boto3>=1.35.0",
+]
+
+[project.scripts]
+nki-box = "nki_box.cli.main:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/nki_box"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+src = ["src", "control_plane/src", "tests", "scripts"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+ignore = ["E501", "B008"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+warn_unused_ignores = true
+mypy_path = ["src", "control_plane/src"]
+exclude = ["dashboard/", "infra/", "build/"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = [
+  "nki_sdk: requires AWS Neuron NKI SDK on Linux x86_64",
+  "gate2_trn2: requires physical AWS trn2.48xlarge silicon",
+  "gate3_chaos: requires Gate 3 Spot interruption chaos harness",
+  "gate3_p2p: requires physical NeuronLink-v3 multi-chip P2P hardware",
+]

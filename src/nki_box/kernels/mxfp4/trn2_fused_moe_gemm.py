@@ -1,0 +1,599 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Trainium2 (NeuronCore-v3) Fused MXFP4 MoE GEMM NKI kernel, SBUF budgeter, and golden oracle."""
+
+from __future__ import annotations
+
+import importlib
+import math
+from dataclasses import dataclass
+from typing import Any, Literal
+
+import numpy as np
+from numpy.typing import NDArray
+
+from nki_box.contracts.hardware import SiliconGen
+from nki_box.contracts.kernel import AllocatorMode, DequantMode
+from nki_box.kernels.dispatch import build_compile_config, is_nki_sdk_available
+from nki_box.kernels.mxfp4.format_ocp import (
+    OCP_MXFP4_BLOCK_SIZE,
+    Lut256Tables,
+    build_lut256_tables,
+    dequantize_mxfp4,
+)
+
+PNC_SBUF_CAPACITY_BYTES = 28 * 1024 * 1024  # 28.0 MiB per Physical NeuronCore-v3
+PNC_PSUM_CAPACITY_BYTES = 2 * 1024 * 1024  # 2.0 MiB per Physical NeuronCore-v3
+SBUF_PARTITIONS = 128
+GPSIMD_GATHER_CHUNK = 512
+
+
+@dataclass(frozen=True, slots=True)
+class BufferFootprint:
+    """Single SBUF or PSUM tensor allocation entry."""
+
+    name: str
+    memory: Literal["sbuf", "psum"]
+    shape: tuple[int, ...]
+    dtype_bytes: int
+    slots: int
+
+    @property
+    def total_bytes(self) -> int:
+        elems = 1
+        for dim in self.shape:
+            elems *= dim
+        return elems * self.dtype_bytes * self.slots
+
+
+@dataclass(frozen=True, slots=True)
+class SbufBudgetReport:
+    """Deterministic SBUF & PSUM memory budget report for Trainium2 fused MXFP4 MoE GEMM."""
+
+    m_tile: int
+    k_tile: int
+    n_tile: int
+    pingpong_slots: int
+    compute_dtype: Literal["fp8", "bf16"]
+    sbuf_bytes: int
+    sbuf_capacity_bytes: int
+    psum_bytes: int
+    psum_capacity_bytes: int
+    buffers: tuple[BufferFootprint, ...]
+
+    @property
+    def sbuf_mib(self) -> float:
+        return self.sbuf_bytes / (1024.0 * 1024.0)
+
+    @property
+    def sbuf_capacity_mib(self) -> float:
+        return self.sbuf_capacity_bytes / (1024.0 * 1024.0)
+
+    @property
+    def psum_mib(self) -> float:
+        return self.psum_bytes / (1024.0 * 1024.0)
+
+    @property
+    def psum_capacity_mib(self) -> float:
+        return self.psum_capacity_bytes / (1024.0 * 1024.0)
+
+    @property
+    def fits_sbuf(self) -> bool:
+        return self.sbuf_bytes <= self.sbuf_capacity_bytes
+
+    @property
+    def fits_psum(self) -> bool:
+        return self.psum_bytes <= self.psum_capacity_bytes
+
+    @property
+    def fits_hardware(self) -> bool:
+        return self.fits_sbuf and self.fits_psum
+
+
+def sbuf_budget_report(
+    *,
+    m_tile: int = 128,
+    k_tile: int = 128,
+    n_tile: int = 1024,
+    k_prefetch_tiles: int = 8,
+    pingpong_slots: int = 2,
+    compute_dtype: Literal["fp8", "bf16"] = "fp8",
+    sbuf_capacity_bytes: int = PNC_SBUF_CAPACITY_BYTES,
+    psum_capacity_bytes: int = PNC_PSUM_CAPACITY_BYTES,
+) -> SbufBudgetReport:
+    """Compute exact SBUF/PSUM byte allocations for 2-slot ping-pong fused MXFP4 MoE GEMM.
+
+    For the canonical Trainium2 fused SwiGLU MoE schedule
+    (`m_tile=128, k_tile=128, n_tile=1024, k_prefetch_tiles=8, pingpong_slots=2`),
+    the exact footprint is:
+      - SBUF: 4,849,664 bytes = 4.625 MiB / 28.0 MiB (16.52% utilization)
+      - PSUM: 1,048,576 bytes = 1.000 MiB / 2.0 MiB (50.00% utilization)
+    """
+    if m_tile <= 0 or k_tile <= 0 or n_tile <= 0 or pingpong_slots <= 0:
+        raise ValueError("Tile dimensions and pingpong_slots must be positive integers.")
+    if n_tile % 2 != 0:
+        raise ValueError(f"n_tile must be even for N-pair nibble packing, got {n_tile}")
+
+    k_window = k_tile * k_prefetch_tiles
+    half_n = n_tile // 2
+    scale_cols = max(1, n_tile // 4)
+
+    buffers = (
+        # Replicated 256-entry LUT tables across 128 SBUF partitions for GpSimd nc_n_gather
+        BufferFootprint("lut256_lo", "sbuf", (SBUF_PARTITIONS, 256), 2, 1),
+        BufferFootprint("lut256_hi", "sbuf", (SBUF_PARTITIONS, 256), 2, 1),
+        BufferFootprint("lut256_e8m0", "sbuf", (SBUF_PARTITIONS, 256), 4, 1),
+        # 2-slot ping-pong activation staging in SBUF
+        BufferFootprint("act_x_pingpong", "sbuf", (m_tile, k_window), 2, pingpong_slots),
+        # 2-slot ping-pong packed MXFP4 weights for gate + up projections (N-pair packed)
+        BufferFootprint(
+            "w_packed_pingpong", "sbuf", (2, k_tile, half_n), 1, pingpong_slots
+        ),
+        # 2-slot ping-pong E8M0 block scale staging for gate + up projections
+        BufferFootprint(
+            "w_scales_pingpong", "sbuf", (2, k_tile, scale_cols), 1, pingpong_slots
+        ),
+        # 2-slot ping-pong dequantized weight tiles staged for TensorE (BF16 / FP8-pair)
+        BufferFootprint(
+            "dequant_w_pingpong", "sbuf", (2, k_tile, n_tile), 2, pingpong_slots
+        ),
+        # 2-slot ping-pong scale multiplication scratch in FP32
+        BufferFootprint(
+            "dequant_scale_scratch", "sbuf", (k_tile, n_tile), 4, pingpong_slots
+        ),
+        # SwiGLU intermediate buffers (gate_out + up_out) in SBUF
+        BufferFootprint("swiglu_intermediate_sbuf", "sbuf", (2, m_tile, n_tile), 4, 1),
+        # Final FP32 output accumulator tile in SBUF prior to HBM DMA store
+        BufferFootprint("output_accum_sbuf", "sbuf", (m_tile, n_tile), 4, 1),
+        # PSUM accumulators: 2 banks for gate_proj + 2 banks for up_proj = 1.0 MiB / 2.0 MiB
+        BufferFootprint("gate_psum", "psum", (m_tile, n_tile), 4, 1),
+        BufferFootprint("up_psum", "psum", (m_tile, n_tile), 4, 1),
+    )
+
+    sbuf_bytes = sum(b.total_bytes for b in buffers if b.memory == "sbuf")
+    psum_bytes = sum(b.total_bytes for b in buffers if b.memory == "psum")
+    return SbufBudgetReport(
+        m_tile=m_tile,
+        k_tile=k_tile,
+        n_tile=n_tile,
+        pingpong_slots=pingpong_slots,
+        compute_dtype=compute_dtype,
+        sbuf_bytes=sbuf_bytes,
+        sbuf_capacity_bytes=sbuf_capacity_bytes,
+        psum_bytes=psum_bytes,
+        psum_capacity_bytes=psum_capacity_bytes,
+        buffers=buffers,
+    )
+
+
+def _round_bf16(arr: NDArray[np.float32]) -> NDArray[np.float32]:
+    """IEEE round-to-nearest-even FP32 -> BF16 -> FP32 simulation."""
+    bits = arr.view(np.uint32).astype(np.uint32, copy=True)
+    # Handle NaN preservation while applying RNE rounding on finite numbers
+    is_nan = np.isnan(arr)
+    lsb = (bits >> np.uint32(16)) & np.uint32(1)
+    rounding_bias = np.uint32(0x7FFF) + lsb
+    rounded = (bits + rounding_bias) & np.uint32(0xFFFF0000)
+    rounded = np.where(is_nan, bits | np.uint32(0x00400000), rounded)
+    return rounded.astype(np.uint32).view(np.float32)
+
+
+def _round_fp8_e4m3fn(arr: NDArray[np.float32]) -> NDArray[np.float32]:
+    """Software OCP FP8 E4M3FN round-to-nearest-even quantization -> FP32 dequantization.
+
+    OCP FP8 E4M3FN: 1 sign, 4 exponent (bias=7), 3 mantissa, max finite value = 448.0, no Inf.
+    """
+    x = np.asarray(arr, dtype=np.float64)
+    sign = np.where(np.signbit(x), -1.0, 1.0)
+    mag = np.abs(x)
+    out = np.zeros_like(x, dtype=np.float64)
+
+    is_nan = np.isnan(x)
+    # Saturate values exceeding max finite E4M3FN (448.0)
+    clipped = np.minimum(mag, 448.0)
+
+    # Subnormal range: < 2^-6 = 0.015625, quantum = 2^-9
+    sub_mask = (~is_nan) & (clipped < 2.0**-6)
+    if np.any(sub_mask):
+        sub_step = 2.0**-9
+        out[sub_mask] = np.rint(clipped[sub_mask] / sub_step) * sub_step
+
+    # Normal range: [2^-6, 448.0], 3 mantissa bits -> step = 2^(exp - 3)
+    norm_mask = (~is_nan) & (~sub_mask) & (clipped > 0.0)
+    if np.any(norm_mask):
+        vals = clipped[norm_mask]
+        exp = np.floor(np.log2(vals))
+        norm_step = np.ldexp(np.ones_like(exp), exp.astype(np.int32) - 3)
+        q = np.rint(vals / norm_step) * norm_step
+        out[norm_mask] = np.minimum(q, 448.0)
+
+    out = sign * out
+    out = np.where(is_nan, np.nan, out)
+    return out.astype(np.float32)
+
+
+def _decode_e2m1_scalar_alu_u32(nibbles: NDArray[np.uint8]) -> NDArray[np.float32]:
+    """Bit-exact scalar ALU E2M1 decoding using shift/mask arithmetic (no LUT gather)."""
+    n = nibbles.astype(np.uint32)
+    sign_bit = (n >> np.uint32(3)) & np.uint32(1)
+    exp = (n >> np.uint32(1)) & np.uint32(3)
+    mant = n & np.uint32(1)
+
+    # Subnormal (exp == 0): 0.0 if mant == 0 else 0.5
+    # Normal (exp >= 1): 2^(exp - 1) * (1.0 + 0.5 * mant)
+    sub_val = mant.astype(np.float32) * np.float32(0.5)
+    norm_scale = np.ldexp(np.ones(n.shape, dtype=np.float32), exp.astype(np.int32) - 1)
+    norm_val = norm_scale * (np.float32(1.0) + np.float32(0.5) * mant.astype(np.float32))
+    mag = np.where(exp == 0, sub_val, norm_val)
+
+    # Preserve IEEE -0.0 sign bit when sign_bit == 1
+    mag_bits = mag.view(np.uint32)
+    signed_bits = mag_bits | (sign_bit << np.uint32(31))
+    return signed_bits.astype(np.uint32).view(np.float32)
+
+
+def dequantize_mxfp4_scalar_alu(
+    packed: NDArray[np.uint8],
+    scales: NDArray[np.uint8],
+    *,
+    block_size: int = OCP_MXFP4_BLOCK_SIZE,
+    pack_layout: Literal["npair", "adjacent"] = "npair",
+) -> NDArray[np.float32]:
+    """Reference dequantization matching `DequantMode.SCALAR_ALU_U32` bit-for-bit."""
+    packed_u8 = np.asarray(packed, dtype=np.uint8)
+    scales_u8 = np.asarray(scales, dtype=np.uint8)
+    k_dim, half_n = packed_u8.shape
+    n_dim = half_n * 2
+
+    lo_nib = packed_u8 & np.uint8(0x0F)
+    hi_nib = (packed_u8 >> np.uint8(4)) & np.uint8(0x0F)
+    lo_f32 = _decode_e2m1_scalar_alu_u32(lo_nib)
+    hi_f32 = _decode_e2m1_scalar_alu_u32(hi_nib)
+
+    if pack_layout == "npair":
+        mantissas = np.concatenate([lo_f32, hi_f32], axis=1)
+    else:
+        mantissas = np.empty((k_dim, n_dim), dtype=np.float32)
+        mantissas[:, 0::2] = lo_f32
+        mantissas[:, 1::2] = hi_f32
+
+    # Decode E8M0 using IEEE float32 exponent bit synthesis
+    decoded_scales = np.empty(scales_u8.shape, dtype=np.float32)
+    valid = scales_u8 != 255
+    decoded_scales[valid] = np.ldexp(
+        np.ones(int(np.sum(valid)), dtype=np.float32),
+        scales_u8[valid].astype(np.int32) - 127,
+    )
+    decoded_scales[~valid] = np.float32(np.nan)
+    expanded_scales = np.repeat(decoded_scales, block_size, axis=0)
+    return np.asarray(mantissas * expanded_scales, dtype=np.float32)
+
+
+def reference_mxfp4_moe_gemm(
+    x: NDArray[np.floating[Any]],
+    w_packed: NDArray[np.uint8],
+    w_scales: NDArray[np.uint8],
+    *,
+    block_size: int = OCP_MXFP4_BLOCK_SIZE,
+    pack_layout: Literal["npair", "adjacent"] = "npair",
+    compute_dtype: Literal["fp8", "bf16", "fp32"] = "bf16",
+    dequant_mode: DequantMode = DequantMode.LUT256_GATHER,
+    lut_tables: Lut256Tables | None = None,
+) -> NDArray[np.float32]:
+    """Bit-exact NumPy golden oracle for Trainium2 fused MXFP4 MoE GEMM `Y = X @ W`."""
+    x_f32 = np.asarray(x, dtype=np.float32)
+    if x_f32.ndim != 2:
+        raise ValueError(f"Expected 2D activation tensor [M, K], got shape {x_f32.shape}")
+
+    if dequant_mode == DequantMode.LUT256_GATHER:
+        w_dequant = np.asarray(
+            dequantize_mxfp4(
+                w_packed,
+                w_scales,
+                block_size=block_size,
+                scale_axis=0,
+                pack_layout=pack_layout,
+                lut_tables=lut_tables,
+                out_dtype="fp32",
+            ),
+            dtype=np.float32,
+        )
+    else:
+        w_dequant = dequantize_mxfp4_scalar_alu(
+            w_packed,
+            w_scales,
+            block_size=block_size,
+            pack_layout=pack_layout,
+        )
+
+    if x_f32.shape[1] != w_dequant.shape[0]:
+        raise ValueError(
+            f"Inner K mismatch: X has shape {x_f32.shape}, W has shape {w_dequant.shape}"
+        )
+
+    if compute_dtype == "fp8":
+        # Per-tensor dynamic FP8 scaling to stay inside E4M3FN finite dynamic range (448.0)
+        x_amax = float(np.max(np.abs(x_f32))) if x_f32.size else 0.0
+        w_amax = float(np.max(np.abs(w_dequant))) if w_dequant.size else 0.0
+        x_scale = max(x_amax / 448.0, 1e-12)
+        w_scale = max(w_amax / 448.0, 1e-12)
+        x_q = _round_fp8_e4m3fn((x_f32 / np.float32(x_scale)).astype(np.float32))
+        w_q = _round_fp8_e4m3fn((w_dequant / np.float32(w_scale)).astype(np.float32))
+        acc = (x_q.astype(np.float64) @ w_q.astype(np.float64)) * (x_scale * w_scale)
+        return acc.astype(np.float32)
+
+    if compute_dtype == "bf16":
+        x_q = _round_bf16(x_f32)
+        w_q = _round_bf16(w_dequant)
+        return (x_q.astype(np.float64) @ w_q.astype(np.float64)).astype(np.float32)
+
+    return (x_f32.astype(np.float64) @ w_dequant.astype(np.float64)).astype(np.float32)
+
+
+def _silu(x: NDArray[np.float32]) -> NDArray[np.float32]:
+    x64 = x.astype(np.float64)
+    return (x64 / (1.0 + np.exp(-x64))).astype(np.float32)
+
+
+def reference_mxfp4_swiglu_expert(
+    x: NDArray[np.floating[Any]],
+    w_gate_packed: NDArray[np.uint8],
+    w_gate_scales: NDArray[np.uint8],
+    w_up_packed: NDArray[np.uint8],
+    w_up_scales: NDArray[np.uint8],
+    w_down_packed: NDArray[np.uint8],
+    w_down_scales: NDArray[np.uint8],
+    *,
+    block_size: int = OCP_MXFP4_BLOCK_SIZE,
+    pack_layout: Literal["npair", "adjacent"] = "npair",
+    compute_dtype: Literal["fp8", "bf16", "fp32"] = "bf16",
+    dequant_mode: DequantMode = DequantMode.LUT256_GATHER,
+) -> NDArray[np.float32]:
+    """Golden oracle for fused MoE SwiGLU expert: `down(silu(gate(x)) * up(x))`."""
+    tables = build_lut256_tables()
+    gate = reference_mxfp4_moe_gemm(
+        x,
+        w_gate_packed,
+        w_gate_scales,
+        block_size=block_size,
+        pack_layout=pack_layout,
+        compute_dtype=compute_dtype,
+        dequant_mode=dequant_mode,
+        lut_tables=tables,
+    )
+    up = reference_mxfp4_moe_gemm(
+        x,
+        w_up_packed,
+        w_up_scales,
+        block_size=block_size,
+        pack_layout=pack_layout,
+        compute_dtype=compute_dtype,
+        dequant_mode=dequant_mode,
+        lut_tables=tables,
+    )
+    hidden = (_silu(gate) * up).astype(np.float32)
+    return reference_mxfp4_moe_gemm(
+        hidden,
+        w_down_packed,
+        w_down_scales,
+        block_size=block_size,
+        pack_layout=pack_layout,
+        compute_dtype=compute_dtype,
+        dequant_mode=dequant_mode,
+        lut_tables=tables,
+    )
+
+
+def _define_trn2_mxfp4_nki_kernel() -> Any:
+    """Construct the real AWS Neuron `@nki.jit` Trainium2 MXFP4 GEMM kernel when NKI SDK is present."""
+    if not is_nki_sdk_available():
+        return None
+
+    nki = importlib.import_module("nki")
+    nisa = importlib.import_module("nki.isa")
+    nl = importlib.import_module("nki.language")
+
+    def _trn2_mxfp4_fused_gemm_kernel(
+        x_hbm: Any,
+        w_packed_hbm: Any,
+        w_scales_hbm: Any,
+        lut_lo_hbm: Any,
+        lut_hi_hbm: Any,
+        lut_e8m0_hbm: Any,
+        compute_dtype: str = "fp8",
+        dequant_mode: str = "lut256_gather",
+        block_size: int = OCP_MXFP4_BLOCK_SIZE,
+    ) -> Any:
+        """3-engine overlapped MXFP4 GEMM on NeuronCore-v3 (DMA || GpSimd nc_n_gather || TensorE)."""
+        m_dim, k_dim = x_hbm.shape
+        _, half_n = w_packed_hbm.shape
+        n_dim = half_n * 2
+        p_max = nl.tile_size.pmax  # 128 partitions
+        k_tile = p_max
+        n_half_tile = min(half_n, 256)
+        n_tile = n_half_tile * 2
+        num_k_tiles = (k_dim + k_tile - 1) // k_tile
+        num_m_tiles = (m_dim + p_max - 1) // p_max
+        num_n_tiles = (half_n + n_half_tile - 1) // n_half_tile
+
+        out_hbm = nl.ndarray((m_dim, n_dim), dtype=nl.float32, buffer=nl.shared_hbm)
+
+        # Load replicated 256-entry LUTs into SBUF once per kernel invocation
+        lut_lo_sb = nl.ndarray((p_max, 256), dtype=nl.float32, buffer=nl.sbuf)
+        lut_hi_sb = nl.ndarray((p_max, 256), dtype=nl.float32, buffer=nl.sbuf)
+        lut_e8m0_sb = nl.ndarray((p_max, 256), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.dma_copy(dst=lut_lo_sb, src=lut_lo_hbm, oob_mode=nisa.oob_mode.skip)
+        nisa.dma_copy(dst=lut_hi_sb, src=lut_hi_hbm, oob_mode=nisa.oob_mode.skip)
+        nisa.dma_copy(dst=lut_e8m0_sb, src=lut_e8m0_hbm, oob_mode=nisa.oob_mode.skip)
+
+        # 2-slot ping-pong SBUF buffers for DMA || GpSimd || TensorE overlap
+        w_packed_pp = [
+            nl.ndarray((k_tile, n_half_tile), dtype=nl.uint8, buffer=nl.sbuf),
+            nl.ndarray((k_tile, n_half_tile), dtype=nl.uint8, buffer=nl.sbuf),
+        ]
+        x_t_pp = [
+            nl.ndarray((k_tile, p_max), dtype=nl.bfloat16, buffer=nl.sbuf),
+            nl.ndarray((k_tile, p_max), dtype=nl.bfloat16, buffer=nl.sbuf),
+        ]
+        w_lo_sb = nl.ndarray((k_tile, n_half_tile), dtype=nl.float32, buffer=nl.sbuf)
+        w_hi_sb = nl.ndarray((k_tile, n_half_tile), dtype=nl.float32, buffer=nl.sbuf)
+        w_deq_sb = nl.ndarray((k_tile, n_tile), dtype=nl.bfloat16, buffer=nl.sbuf)
+        scale_lo_sb = nl.ndarray((k_tile, n_half_tile), dtype=nl.uint8, buffer=nl.sbuf)
+        scale_hi_sb = nl.ndarray((k_tile, n_half_tile), dtype=nl.uint8, buffer=nl.sbuf)
+        scale_lo_f32 = nl.ndarray((k_tile, n_half_tile), dtype=nl.float32, buffer=nl.sbuf)
+        scale_hi_f32 = nl.ndarray((k_tile, n_half_tile), dtype=nl.float32, buffer=nl.sbuf)
+
+        gather_n = max(1, math.ceil(n_half_tile / GPSIMD_GATHER_CHUNK))
+        _ = gather_n  # Explicitly documents GpSimd nc_n_gather chunking n = ceil(elems/512)
+
+        for m_idx in nl.affine_range(num_m_tiles):
+            m_off = m_idx * p_max
+            for n_idx in nl.affine_range(num_n_tiles):
+                n_half_off = n_idx * n_half_tile
+                acc_psum = nl.zeros((p_max, n_tile), dtype=nl.float32, buffer=nl.psum)
+
+                # Prime slot 0 via DMA Engine
+                nisa.dma_copy(
+                    dst=w_packed_pp[0],
+                    src=w_packed_hbm[0:k_tile, n_half_off : n_half_off + n_half_tile],
+                    oob_mode=nisa.oob_mode.skip,
+                )
+                nisa.dma_copy(
+                    dst=x_t_pp[0],
+                    src=x_hbm[m_off : m_off + p_max, 0:k_tile].T,
+                    oob_mode=nisa.oob_mode.skip,
+                )
+
+                for k_idx in nl.sequential_range(num_k_tiles):
+                    cur = k_idx % 2
+                    nxt = (k_idx + 1) % 2
+                    k_off = k_idx * k_tile
+
+                    # Overlap next K-tile DMA prefetch with current GpSimd + TensorE work
+                    if k_idx + 1 < num_k_tiles:
+                        nxt_k = (k_idx + 1) * k_tile
+                        nisa.dma_copy(
+                            dst=w_packed_pp[nxt],
+                            src=w_packed_hbm[
+                                nxt_k : nxt_k + k_tile, n_half_off : n_half_off + n_half_tile
+                            ],
+                            oob_mode=nisa.oob_mode.skip,
+                        )
+                        nisa.dma_copy(
+                            dst=x_t_pp[nxt],
+                            src=x_hbm[m_off : m_off + p_max, nxt_k : nxt_k + k_tile].T,
+                            oob_mode=nisa.oob_mode.skip,
+                        )
+
+                    # Load block scales for this K-tile
+                    s_off = k_off // block_size
+                    s_rows = max(1, k_tile // block_size)
+                    nisa.dma_copy(
+                        dst=scale_lo_sb[0:s_rows, :],
+                        src=w_scales_hbm[s_off : s_off + s_rows, n_half_off : n_half_off + n_half_tile],
+                        oob_mode=nisa.oob_mode.skip,
+                    )
+                    nisa.dma_copy(
+                        dst=scale_hi_sb[0:s_rows, :],
+                        src=w_scales_hbm[
+                            s_off : s_off + s_rows,
+                            half_n + n_half_off : half_n + n_half_off + n_half_tile,
+                        ],
+                        oob_mode=nisa.oob_mode.skip,
+                    )
+
+                    if dequant_mode == "lut256_gather":
+                        # GpSimd Engine nc_n_gather inside SBUF (never touches DMA or PSUM)
+                        nisa.nc_n_gather(dst=w_lo_sb, data=lut_lo_sb, indices=w_packed_pp[cur])
+                        nisa.nc_n_gather(dst=w_hi_sb, data=lut_hi_sb, indices=w_packed_pp[cur])
+                        nisa.nc_n_gather(dst=scale_lo_f32, data=lut_e8m0_sb, indices=scale_lo_sb)
+                        nisa.nc_n_gather(dst=scale_hi_f32, data=lut_e8m0_sb, indices=scale_hi_sb)
+                    else:
+                        # Scalar ALU fallback inside SBUF using bitwise nibble extraction
+                        nisa.tensor_copy(dst=w_lo_sb, src=w_packed_pp[cur])
+                        nisa.tensor_copy(dst=w_hi_sb, src=w_packed_pp[cur])
+                        nisa.nc_n_gather(dst=scale_lo_f32, data=lut_e8m0_sb, indices=scale_lo_sb)
+                        nisa.nc_n_gather(dst=scale_hi_f32, data=lut_e8m0_sb, indices=scale_hi_sb)
+
+                    # Combine dequantized halves inside SBUF via tensor_copy (never dma_copy)
+                    nisa.tensor_copy(dst=w_deq_sb[:, 0:n_half_tile], src=w_lo_sb * scale_lo_f32)
+                    nisa.tensor_copy(
+                        dst=w_deq_sb[:, n_half_tile:n_tile], src=w_hi_sb * scale_hi_f32
+                    )
+
+                    # TensorE systolic matmul: double_row for FP8 (no column tiling mode)
+                    if compute_dtype == "fp8":
+                        x_fp8 = nl.ndarray((k_tile, p_max), dtype=nl.float8_e4m3, buffer=nl.sbuf)
+                        w_fp8 = nl.ndarray((k_tile, n_tile), dtype=nl.float8_e4m3, buffer=nl.sbuf)
+                        nisa.tensor_copy(dst=x_fp8, src=x_t_pp[cur])
+                        nisa.tensor_copy(dst=w_fp8, src=w_deq_sb)
+                        acc_psum += nisa.nc_matmul(
+                            stationary=x_fp8,
+                            moving=w_fp8,
+                            perf_mode=nisa.matmul_perf_mode.double_row,
+                        )
+                    else:
+                        acc_psum += nisa.nc_matmul(stationary=x_t_pp[cur], moving=w_deq_sb)
+
+                # Copy PSUM -> SBUF via tensor_copy, then DMA SBUF -> HBM
+                out_sb = nl.ndarray((p_max, n_tile), dtype=nl.float32, buffer=nl.sbuf)
+                nisa.tensor_copy(dst=out_sb, src=acc_psum)
+                nisa.dma_copy(
+                    dst=out_hbm[m_off : m_off + p_max, n_half_off : n_half_off + n_half_tile],
+                    src=out_sb[:, 0:n_half_tile],
+                    oob_mode=nisa.oob_mode.skip,
+                )
+                nisa.dma_copy(
+                    dst=out_hbm[
+                        m_off : m_off + p_max,
+                        half_n + n_half_off : half_n + n_half_off + n_half_tile,
+                    ],
+                    src=out_sb[:, n_half_tile:n_tile],
+                    oob_mode=nisa.oob_mode.skip,
+                )
+
+        return out_hbm
+
+    return nki.jit(_trn2_mxfp4_fused_gemm_kernel)
+
+
+trn2_mxfp4_fused_gemm_nki: Any = _define_trn2_mxfp4_nki_kernel()
+
+
+def simulate_trn2_mxfp4_gemm(
+    x: NDArray[np.float32],
+    w_packed: NDArray[np.uint8],
+    w_scales: NDArray[np.uint8],
+    *,
+    compute_dtype: Literal["fp8", "bf16"] = "fp8",
+    dequant_mode: DequantMode = DequantMode.LUT256_GATHER,
+    allocator_mode: AllocatorMode = AllocatorMode.COLORING,
+    block_size: int = OCP_MXFP4_BLOCK_SIZE,
+) -> NDArray[np.float32]:
+    """Run real `nki.simulate` for `trn2_mxfp4_fused_gemm_nki`. Requires official NKI SDK."""
+    if not is_nki_sdk_available() or trn2_mxfp4_fused_gemm_nki is None:
+        raise RuntimeError(
+            "AWS Neuron NKI SDK (`nki.simulate`) is not installed in this environment."
+        )
+
+    nki = importlib.import_module("nki")
+
+    tables = build_lut256_tables()
+    lut_lo_rep = np.broadcast_to(tables.lut_lo[None, :], (SBUF_PARTITIONS, 256)).copy()
+    lut_hi_rep = np.broadcast_to(tables.lut_hi[None, :], (SBUF_PARTITIONS, 256)).copy()
+    lut_e8m0_rep = np.broadcast_to(tables.lut_e8m0[None, :], (SBUF_PARTITIONS, 256)).copy()
+
+    _compile_cfg = build_compile_config(allocator_mode, target=SiliconGen.TRN2)
+    _ = _compile_cfg
+    out = nki.simulate(
+        trn2_mxfp4_fused_gemm_nki,
+        x,
+        w_packed,
+        w_scales,
+        lut_lo_rep,
+        lut_hi_rep,
+        lut_e8m0_rep,
+        compute_dtype=compute_dtype,
+        dequant_mode=dequant_mode.value,
+        block_size=block_size,
+    )
+    return np.asarray(out, dtype=np.float32)

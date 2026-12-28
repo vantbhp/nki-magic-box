@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: Apache-2.0
+# HuggingFace #1 Trending (Dec 28, 2026): zai-org/GLM-5.4
+# 78 physical layers (26 Prelude + 2x28 Looped Middle + 24 Coda = 106 effective),
+# 256 routed + 1 shared MoE, MLA (kv_lora_rank=512) + DSA, MXFP8 [1,32] / MXFP4-FP8, Vision.
+id: glm_5_4_loop_moe
+archetype: looped_recursive
+match_hf:
+  model_types: [glm_loop_text, glm_loop]
+  architectures_regex: ".*GlmLoopForConditionalGeneration.*"
+quantization:
+  default: mxfp8
+  block_size: 32
+  scale_dtype: e8m0
+  nibble_order: low_first
+  kv_cache_dtype: fp8_e4m3
+  exclude_regex: "(embed|lm_head|norm|router|gate$|vision)"
+structure:
+  attention_variant: mla
+  moe_routing: topk_sigmoid
+  shared_expert_mode: parallel_add
+  norm: rmsnorm
+  activation: silu_glu
+  rope: yarn
+  num_recurrent_loops: 2
+  multimodal_modalities: [vision]
+weights:
+  embed: model.language_model.embed_tokens.weight
+  final_norm: model.language_model.norm.weight
+  lm_head: lm_head.weight
+  layer_prefix: model.language_model.layers.{i}
+  tensors:
+    input_norm: input_layernorm.weight
+    post_norm: post_attention_layernorm.weight
+    q_a_proj: self_attn.q_a_proj
+    q_b_proj: self_attn.q_b_proj
+    kv_a_proj: self_attn.kv_a_proj_with_mqa
+    kv_b_proj: self_attn.kv_b_proj
+    o_proj: self_attn.o_proj
+    router: mlp.gate.weight
+    expert_gate_proj: mlp.experts.{e}.gate_proj
+    expert_up_proj: mlp.experts.{e}.up_proj
+    expert_down_proj: mlp.experts.{e}.down_proj
+    shared_gate_proj: mlp.shared_experts.gate_proj
+    shared_up_proj: mlp.shared_experts.up_proj
+    shared_down_proj: mlp.shared_experts.down_proj
+  quant_suffixes:
+    packed: .weight
+    scale: .weight_scale_inv
+    fallback_raw: .weight

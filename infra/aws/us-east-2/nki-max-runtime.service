@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: Apache-2.0
+[Unit]
+Description=Hard Poweroff Action Triggered by nki-max-runtime.timer at 4h00m Uptime
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/logger -t nki-max-runtime "4h00m hard cost-guard limit reached; powering off Spot instance."
+ExecStart=/bin/systemctl poweroff --no-block

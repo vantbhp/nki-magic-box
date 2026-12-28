@@ -1,0 +1,20 @@
+NKI Magic Box (nki-magic-box)
+Copyright 2026 NKI Magic Box Contributors
+
+This product is an original, clean-room Apache-2.0 implementation targeting
+AWS Trainium (trn1 / trn2 / trn3) accelerators via the public AWS Neuron SDK
+and Neuron Kernel Interface (NKI) specifications.
+
+Approved Apache-2.0 / MIT-0 upstream ecosystem interfaces referenced:
+- AWS Neuron SDK & Neuron Kernel Interface (NKI) public ISA documentation
+- aws-neuron/neuronx-distributed-inference (Apache-2.0)
+- aws-neuron/nki-library / nkilib (Apache-2.0)
+- aws-neuron/nki-samples (MIT-0)
+- Open Compute Project (OCP) Microscaling Formats (MX) Specification v1.0
+
+Clean-Room Provenance Declaration:
+This repository contains zero forked or copied source code from
+Covex-Code/covex-neuron or vllm-project/vllm-neuron. Publicly published
+benchmark figures and architectural lessons cited in docs/ and
+benchmarks/reference_baselines.json are strictly attributed as external
+references for reproducible evaluation.

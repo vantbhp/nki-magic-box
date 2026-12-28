@@ -1,0 +1,128 @@
+# SPDX-License-Identifier: Apache-2.0
+# Dual-Flagship 8 + 8 on ONE trn2.48xlarge Spot ($8.60/h, 1,536 GiB HBM3e + 2 TB DDR5):
+# - Pool A (8 chips, TP=32, 768 GiB): deepseek-ai/DeepSeek-V4.1-Flash-1214 (552B MoE FP8 + 196B Engram DDR5)
+# - Pool B (8 chips, TP=32, 768 GiB): zai-org/GLM-5.4 (750B Loop Transformer MXFP4-FP8)
+apiVersion: nki-box/v1alpha1
+kind: MagicBoxStack
+metadata:
+  name: dual-flagship-8-8-deepseek-glm54
+  preset: flex_multi_flagship
+  environment: production
+
+hardware:
+  instance_type: trn2.48xlarge
+  lnc_config: 2
+  nvme_scratch_dir: /mnt/nvme0/nki-box
+  ddr5_staging_gib: 1024
+  spot_price_source: override
+  spot_price_override_usd_hr: 8.60
+
+runtime:
+  engine: nxdi_custom
+  interstage_transport: none
+  posix_shm_dir: /dev/shm/nki-box
+  nki_comm_mailboxes:
+    - 1MB
+    - 8MB
+    - 32MB
+  min_microbatches: 1
+  chunked_prefill_tokens: 1024
+  host_kv_offload_gib: 512
+  enable_ssm_experimental: false
+
+host_hub:
+  scheduler_cores: 0-31
+  plugin_cores: 32-127
+  hydrator_io_cores: 128-191
+  semantic_router_enabled: true
+  vaegis_guard_enabled: true
+  vaegis_guard_fail_mode: fail_closed
+  cpu_reranker_enabled: false
+
+cache:
+  enabled: true
+  s3_uri: s3://nki-box-neff-cache-us-east-2/prod/v1
+  weights_s3_uri: s3://nki-box-weights-us-east-2/prod/v1
+  region: us-east-2
+  require_vpc_endpoint: true
+  compression: zstd
+  multipart_concurrency: 16
+  verify_sha256: true
+
+pools:
+  - pool_id: pool_deepseek
+    role: flagship_reasoning
+    model_id: deepseek-v4.1-flash-1214
+    hf_repo: deepseek-ai/DeepSeek-V4.1-Flash-1214
+    revision: "0000000000000000000000000000000000000000"
+    archetype_yaml: configs/archetypes/deepseek_v41_flash_1214.yaml
+    quant_format: fp8_e4m3
+    kernel_policy: nki_first
+    chips: 8
+    tp: 32
+    pp: 1
+    dp: 1
+    max_seq_len: 131072
+    batch_buckets: [1, 4, 8, 16]
+    capabilities: [chat, reasoning, coding, tools, vision]
+    overflow_mapping:
+      bedrock_model_id: us.anthropic.claude-sonnet-4-20250514-v1:0
+      openrouter_model_id: deepseek/deepseek-v4.1-flash
+    num_hidden_layers: 40
+    hidden_size: 5120
+    num_attention_heads: 64
+    num_key_value_heads: 1
+    num_routed_experts: 384
+    num_shared_experts: 1
+    weights_gib_override: 514.1
+
+  - pool_id: pool_glm54
+    role: high_throughput_workhorse
+    model_id: glm-5.4-mxfp4
+    hf_repo: zai-org/GLM-5.4
+    revision: "0000000000000000000000000000000000000000"
+    archetype_yaml: configs/archetypes/glm_5_4_loop_moe.yaml
+    quant_format: mxfp4
+    kernel_policy: nki_first
+    chips: 8
+    tp: 32
+    pp: 1
+    dp: 1
+    max_seq_len: 131072
+    batch_buckets: [1, 4, 8, 16]
+    capabilities: [chat, reasoning, coding, tools, vision]
+    overflow_mapping:
+      bedrock_model_id: us.anthropic.claude-sonnet-4-20250514-v1:0
+      openrouter_model_id: z-ai/glm-5.4
+    num_hidden_layers: 78
+    hidden_size: 6144
+    num_attention_heads: 64
+    num_key_value_heads: 64
+    num_routed_experts: 256
+    num_shared_experts: 1
+    weights_gib_override: 371.1
+
+control_plane:
+  enabled: true
+  endpoint_url: https://cp.nki-box.internal
+  worker_token_env: NKI_BOX_WORKER_TOKEN
+  heartbeat_interval_sec: 5
+  imds_poll_interval_sec: 2
+  drain_timeout_sec: 90
+
+overflow:
+  enabled: true
+  pii_firewall_fail_closed: true
+  budget_cap_usd_per_min: 5.0
+  budget_cap_usd_per_day: 50.0
+  providers:
+    - name: bedrock
+      priority: 1
+      region: us-east-2
+      api_key_env: null
+      timeout_ms: 45000
+    - name: openrouter
+      priority: 2
+      region: null
+      api_key_env: OPENROUTER_API_KEY
+      timeout_ms: 45000

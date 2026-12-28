@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: Apache-2.0
+# HuggingFace #11 Trending (Dec 28, 2026): inclusionAI/Ling-3.3-flash
+# 72L Sparse MoE (512 routed Top-8 + 1 shared, kv_lora_rank=512, FP8 [128,128]) + Vision.
+id: ling_3_3_flash_moe
+archetype: sparse_moe
+match_hf:
+  model_types: [bailing_hybrid]
+  architectures_regex: ".*BailingMoeV3.*"
+quantization:
+  default: fp8_e4m3
+  block_size: 128
+  scale_dtype: fp32
+  nibble_order: low_first
+  kv_cache_dtype: fp8_e4m3
+structure:
+  attention_variant: mla
+  moe_routing: topk_sigmoid
+  shared_expert_mode: parallel_add
+  norm: rmsnorm
+  activation: silu_glu
+  rope: yarn
+  multimodal_modalities: [vision]
+weights:
+  embed: model.word_embeddings.weight
+  final_norm: model.norm.weight
+  lm_head: lm_head.weight
+  layer_prefix: model.layers.{i}
+  tensors:
+    input_norm: input_layernorm.weight
+    post_norm: post_attention_layernorm.weight
+    q_proj: attention.query_key_value
+    o_proj: attention.dense
+    router: mlp.gate.weight
+    expert_gate_proj: mlp.experts.{e}.gate_proj
+    expert_up_proj: mlp.experts.{e}.up_proj
+    expert_down_proj: mlp.experts.{e}.down_proj
+    shared_gate_proj: mlp.shared_experts.gate_proj
+    shared_up_proj: mlp.shared_experts.up_proj
+    shared_down_proj: mlp.shared_experts.down_proj
+  quant_suffixes:
+    packed: .weight
+    scale: .weight_scale_inv
+    fallback_raw: .weight

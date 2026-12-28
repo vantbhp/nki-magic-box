@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: Apache-2.0
+# HuggingFace #5 Trending (Dec 28, 2026): Qwen/Qwen4-35B-A3B (Apache-2.0)
+# 35B MoE backbone (3-3.8B active, 40L = 10x[3x Gated DeltaNet + 1x QSA], 256 routed + 1 shared)
+# + 20.5B Per-Layer N-gram Embedding (PLE offloaded to 2 TB Host DDR5) + 2B MTP + Vision.
+id: qwen4_35b_a3b
+archetype: hybrid_linear_ssm
+match_hf:
+  model_types: [qwen4_moe_text, qwen4_moe, qwen3_moe]
+  architectures_regex: "Qwen[34]MoeFor(CausalLM|ConditionalGeneration)"
+quantization:
+  default: fp8_e4m3
+  block_size: 128
+  scale_dtype: fp32
+  nibble_order: low_first
+  kv_cache_dtype: fp8_e4m3
+  exclude_regex: "(embed|lm_head|norm|router|gate$|ple|vision)"
+structure:
+  attention_variant: linear_deltanet
+  moe_routing: topk_softmax
+  shared_expert_mode: parallel_add
+  norm: rmsnorm
+  activation: silu_glu
+  rope: ntk
+  multimodal_modalities: [vision]
+weights:
+  embed: model.language_model.embed_tokens.weight
+  final_norm: model.language_model.norm.weight
+  lm_head: lm_head.weight
+  layer_prefix: model.language_model.layers.{i}
+  tensors:
+    input_norm: input_layernorm.weight
+    post_norm: post_attention_layernorm.weight
+    q_proj: self_attn.q_proj
+    k_proj: self_attn.k_proj
+    v_proj: self_attn.v_proj
+    o_proj: self_attn.o_proj
+    q_norm: self_attn.q_norm.weight
+    k_norm: self_attn.k_norm.weight
+    router: mlp.gate.weight
+    expert_gate_proj: mlp.experts.{e}.gate_proj
+    expert_up_proj: mlp.experts.{e}.up_proj
+    expert_down_proj: mlp.experts.{e}.down_proj
+    shared_gate_proj: mlp.shared_expert.gate_proj
+    shared_up_proj: mlp.shared_expert.up_proj
+    shared_down_proj: mlp.shared_expert.down_proj
+  quant_suffixes:
+    packed: .weight
+    scale: .weight_scale_inv
+    fallback_raw: .weight

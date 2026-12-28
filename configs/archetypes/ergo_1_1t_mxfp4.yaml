@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: Apache-2.0
+id: ergo_1_1t_mxfp4
+archetype: sparse_moe
+match_hf:
+  model_types: [ergo, ergo_moe]
+  architectures_regex: ".*Ergo.*"
+quantization:
+  default: mxfp4
+  block_size: 32
+  scale_dtype: e8m0
+  nibble_order: low_first
+  kv_cache_dtype: fp8_e4m3
+  exclude_regex: "(embed|lm_head|norm|router|gate$|self_attn|shared_expert)"
+structure:
+  attention_variant: gqa
+  moe_routing: topk_softmax
+  shared_expert_mode: parallel_add
+  norm: rmsnorm
+  activation: silu_glu
+  rope: yarn
+weights:
+  embed: model.embed_tokens.weight
+  final_norm: model.norm.weight
+  lm_head: lm_head.weight
+  layer_prefix: model.layers.{i}
+  tensors:
+    input_norm: input_layernorm.weight
+    post_norm: post_attention_layernorm.weight
+    q_proj: self_attn.q_proj
+    k_proj: self_attn.k_proj
+    v_proj: self_attn.v_proj
+    o_proj: self_attn.o_proj
+    router: mlp.gate.weight
+    expert_gate_proj: mlp.experts.{e}.gate_proj
+    expert_up_proj: mlp.experts.{e}.up_proj
+    expert_down_proj: mlp.experts.{e}.down_proj
+    shared_gate_proj: mlp.shared_expert.gate_proj
+    shared_up_proj: mlp.shared_expert.up_proj
+    shared_down_proj: mlp.shared_expert.down_proj
+  quant_suffixes:
+    packed: .weight_packed
+    scale: .weight_scale
+    fallback_raw: .weight

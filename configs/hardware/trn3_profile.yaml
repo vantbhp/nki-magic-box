@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: Apache-2.0
+profile_id: trn3_profile
+instance_type: trn3.48xlarge
+silicon: trn3
+neuroncore_arch: NeuronCore-v4
+chips: 16
+physical_cores_per_chip: 8
+default_lnc: 2
+lncs_per_chip: 4
+total_lncs: 64
+hbm_gib_per_chip: 128.0
+hbm_gib_per_lnc: 32.0
+total_hbm_gib: 2048.0
+hbm_bandwidth_tb_s_per_chip: 4.0
+sbuf_mib_per_pnc: 28.0
+sbuf_partitions: 128
+psum_mib_per_pnc: 2.0
+topology_kind: torus_2d_4x4
+torus_rows: 4
+torus_cols: 4
+legal_lnc_strides: [1, 4, 16]
+interconnect: NeuronLink-v4
+host_vcpus: 192
+host_ram_gib: 2048.0
+nvme_scratch_gib: 7600.0
+efa_gbps: 3200
+native_dtypes: [fp32, tf32, bf16, fp16, fp8_e4m3, mxfp8, mxfp4]
+hardware_mx_matmul: true
+runtime_reserve_gib_per_lnc: 2.0

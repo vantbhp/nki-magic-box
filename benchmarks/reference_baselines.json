@@ -1,0 +1,57 @@
+{
+  "_license": "SPDX-License-Identifier: Apache-2.0",
+  "_provenance": "Strictly attributed external published reference figures for reproducible Gate 2 comparison. ZERO figures below were measured by nki-magic-box; nki_magic_box_measured stays null until live trn2.48xlarge silicon benchmarks complete.",
+  "schema_version": "1.0",
+  "physical_chip_normalization": {
+    "instance_type": "trn2.48xlarge",
+    "physical_chips": 16,
+    "logical_neuron_cores_lnc2": 64,
+    "rule": "All tok/s/chip comparisons divide aggregate throughput by 16 physical Trainium2 chips."
+  },
+  "external_references": {
+    "covex_neuron_public": {
+      "attribution": "Publicly published Covex-Code/covex-neuron benchmark discussions & Issue #29 (clean-room external reference only; zero code reused).",
+      "topology": "TP=64 on trn2.48xlarge (16 physical chips, LNC=2)",
+      "compile_times_minutes": {
+        "cold_approx": 47.0,
+        "warm_approx": 29.0
+      },
+      "issue_29_mxfp4_naive_dequant_slowdown_factor": 3.0,
+      "mxfp4_sa2": {
+        "p90_tok_s_per_user": 3.03,
+        "tok_s_per_chip_16chips": 925.0,
+        "ttft_p90_seconds": 9.9
+      },
+      "d_stack_c24": {
+        "concurrency": 24,
+        "p90_tok_s_per_user": 6.28
+      }
+    }
+  },
+  "aws_us_east_2_spot_pricing_usd_per_hour": {
+    "region": "us-east-2",
+    "trn2_48xlarge": {
+      "observed_low_az_usd_hr": 8.6,
+      "observed_secondary_az_usd_hr": 9.03,
+      "gate2_launch_spike_guard_usd_hr": 11.5,
+      "notes": "Verify live via aws ec2 describe-spot-price-history immediately prior to Gate 2 launch."
+    },
+    "p5en_48xlarge": {
+      "observed_spot_usd_hr": 34.11,
+      "notes": "External GPU comparison baseline in us-east-2."
+    },
+    "g7e": {
+      "observed_spot_usd_hr": null,
+      "notes": "null — verify live at Gate 2 via aws ec2 describe-spot-price-history"
+    }
+  },
+  "nki_magic_box_measured": {
+    "status": "UNMEASURED_PENDING_GATE2_TRN2_SILICON",
+    "cold_compile_minutes": null,
+    "warm_compile_minutes": null,
+    "mxfp4_p90_tok_s_per_user": null,
+    "mxfp4_tok_s_per_chip_16chips": null,
+    "ttft_p90_seconds": null,
+    "sbuf_spill_bytes": null
+  }
+}

@@ -1,0 +1,69 @@
+{
+  "family": "nki-magic-box-control-plane",
+  "networkMode": "awsvpc",
+  "requiresCompatibilities": ["FARGATE"],
+  "cpu": "1024",
+  "memory": "2048",
+  "executionRoleArn": "arn:aws:iam::ACCOUNT_ID:role/nki-box-ecs-execution-role",
+  "taskRoleArn": "arn:aws:iam::ACCOUNT_ID:role/nki-box-control-plane-task-role",
+  "runtimePlatform": {
+    "cpuArchitecture": "X86_64",
+    "operatingSystemFamily": "LINUX"
+  },
+  "containerDefinitions": [
+    {
+      "name": "control-plane",
+      "image": "ACCOUNT_ID.dkr.ecr.us-east-2.amazonaws.com/nki-magic-box-control-plane:latest",
+      "essential": true,
+      "portMappings": [
+        {
+          "containerPort": 8080,
+          "hostPort": 8080,
+          "protocol": "tcp"
+        }
+      ],
+      "environment": [
+        {
+          "name": "AWS_REGION",
+          "value": "us-east-2"
+        },
+        {
+          "name": "NKI_BOX_STACK_CONFIG",
+          "value": "/app/configs/stacks/canonical_10_4_2.yaml"
+        },
+        {
+          "name": "NKI_BOX_INITIAL_SPOT_STATE",
+          "value": "WARM_SPOT"
+        }
+      ],
+      "secrets": [
+        {
+          "name": "NKI_BOX_WORKER_TOKEN",
+          "valueFrom": "arn:aws:secretsmanager:us-east-2:ACCOUNT_ID:secret:nki-box/worker-hmac-token"
+        },
+        {
+          "name": "OPENROUTER_API_KEY",
+          "valueFrom": "arn:aws:secretsmanager:us-east-2:ACCOUNT_ID:secret:nki-box/openrouter-api-key"
+        }
+      ],
+      "healthCheck": {
+        "command": [
+          "CMD-SHELL",
+          "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=2)\""
+        ],
+        "interval": 15,
+        "timeout": 5,
+        "retries": 3,
+        "startPeriod": 10
+      },
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "/ecs/nki-magic-box-control-plane",
+          "awslogs-region": "us-east-2",
+          "awslogs-stream-prefix": "cp"
+        }
+      }
+    }
+  ]
+}
