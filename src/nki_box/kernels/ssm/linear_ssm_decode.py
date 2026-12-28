@@ -1,5 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Primitive #3: Gated DeltaNet / Mamba-2 chunkwise C=128 prefill & SBUF-pinned recurrent decode."""
+"""Primitive #3: Single-step Gated DeltaNet NKI decode kernel + DeltaNet/Mamba-2 NumPy oracles.
+
+Kernel scope boundary:
+  - `_linear_ssm_decode_kernel` (`@nki.jit`) implements single-step Gated DeltaNet recurrent
+    forward decode only, using `nisa.nc_transpose` and `nisa.nc_matmul` inside SBUF.
+  - It is NOT a full Mamba-2 SSM NKI kernel and does NOT include a backward pass; chunkwise
+    WY prefill and Mamba-2 SSD exist in this module strictly as NumPy reference oracles.
+"""
 
 from __future__ import annotations
 
@@ -10,7 +17,9 @@ from typing import Any, Literal
 import numpy as np
 from numpy.typing import NDArray
 
-from nki_box.kernels.dispatch import is_nki_sdk_available
+from nki_box.contracts.hardware import SiliconGen
+from nki_box.contracts.kernel import AllocatorMode
+from nki_box.kernels.dispatch import build_compile_config, is_nki_sdk_available
 
 DTYPE_BYTES: dict[str, int] = {
     "fp32": 4,
@@ -258,14 +267,20 @@ def reference_mamba2_ssd_step(
     return y.astype(np.float32), next_s.astype(np.float32)
 
 
-def _define_linear_ssm_decode_nki_kernel() -> Any:
-    """Construct the real `@nki.jit` SBUF-pinned Gated DeltaNet decode kernel with `nisa.dma_transpose`."""
+_LINEAR_SSM_KERNEL_CACHE: dict[AllocatorMode, Any] = {}
+
+
+def _define_linear_ssm_decode_nki_kernel(
+    allocator_mode: AllocatorMode = AllocatorMode.COLORING,
+) -> Any:
+    """Construct `@nki.jit(compile_config=...)` single-step Gated DeltaNet decode kernel (`nisa.nc_transpose`)."""
     if not is_nki_sdk_available():
         return None
 
     nki = importlib.import_module("nki")
     nisa = importlib.import_module("nki.isa")
     nl = importlib.import_module("nki.language")
+    compile_cfg = build_compile_config(allocator_mode, target=SiliconGen.TRN2)
 
     def _linear_ssm_decode_kernel(
         state_hbm: Any,
@@ -275,7 +290,11 @@ def _define_linear_ssm_decode_nki_kernel() -> Any:
         alpha: float,
         beta: float,
     ) -> tuple[Any, Any]:
-        """Single-step Gated DeltaNet decode kernel pinned in SBUF using NKI 0.8.1 ISA."""
+        """Single-step Gated DeltaNet forward decode kernel in SBUF using `nisa.nc_transpose`.
+
+        Scope: forward-only single-token Gated DeltaNet recurrence for one `(D_k, D_v)` state tile.
+        Does not implement full Mamba-2 SSM or backward-pass gradients.
+        """
         d_k, d_v = state_hbm.shape  # (128, 128) or (64, 64)
         state_sb = nl.ndarray((d_k, d_v), dtype=nl.float32, buffer=nl.sbuf)
         q_f32_sb = nl.ndarray((d_k, 1), dtype=nl.float32, buffer=nl.sbuf)
@@ -300,7 +319,7 @@ def _define_linear_ssm_decode_nki_kernel() -> Any:
 
         # pred_v = decayed^T @ k -> (d_v, 1)
         pred_psum = nl.ndarray((d_v, 1), dtype=nl.float32, buffer=nl.psum)
-        nisa.nc_matmul(dst=pred_psum, stationary=decayed_bf16, moving=k_sb)
+        nisa.nc_matmul(dst=pred_psum, stationary=decayed_bf16, moving=k_sb, accumulate=False)
         pred_sb = nl.ndarray((d_v, 1), dtype=nl.float32, buffer=nl.sbuf)
         nisa.tensor_copy(dst=pred_sb, src=pred_psum)
 
@@ -312,7 +331,7 @@ def _define_linear_ssm_decode_nki_kernel() -> Any:
         delta_bf16 = nl.ndarray((d_v, 1), dtype=nl.bfloat16, buffer=nl.sbuf)
         nisa.tensor_copy(dst=delta_bf16, src=delta_f32)
 
-        # Transpose k (d_k, 1) -> (1, d_k) and delta (d_v, 1) -> (1, d_v) for outer product
+        # Transpose k (d_k, 1) -> (1, d_k) and delta (d_v, 1) -> (1, d_v) via nisa.nc_transpose
         k_t_psum = nl.ndarray((1, d_k), dtype=nl.bfloat16, buffer=nl.psum)
         nisa.nc_transpose(dst=k_t_psum, data=k_sb)
         k_t_sb = nl.ndarray((1, d_k), dtype=nl.bfloat16, buffer=nl.sbuf)
@@ -325,7 +344,7 @@ def _define_linear_ssm_decode_nki_kernel() -> Any:
 
         # Outer product k @ delta^T = k_t_sb.T @ delta_t_sb -> (d_k, d_v)
         upd_psum = nl.ndarray((d_k, d_v), dtype=nl.float32, buffer=nl.psum)
-        nisa.nc_matmul(dst=upd_psum, stationary=k_t_sb, moving=delta_t_sb)
+        nisa.nc_matmul(dst=upd_psum, stationary=k_t_sb, moving=delta_t_sb, accumulate=False)
         upd_sb = nl.ndarray((d_k, d_v), dtype=nl.float32, buffer=nl.sbuf)
         nisa.tensor_copy(dst=upd_sb, src=upd_psum)
 
@@ -336,7 +355,7 @@ def _define_linear_ssm_decode_nki_kernel() -> Any:
 
         # o_t = next_state^T @ q -> (d_v, 1)
         out_psum = nl.ndarray((d_v, 1), dtype=nl.float32, buffer=nl.psum)
-        nisa.nc_matmul(dst=out_psum, stationary=next_state_bf16, moving=q_sb)
+        nisa.nc_matmul(dst=out_psum, stationary=next_state_bf16, moving=q_sb, accumulate=False)
         out_sb = nl.ndarray((d_v, 1), dtype=nl.float32, buffer=nl.sbuf)
         nisa.tensor_copy(dst=out_sb, src=out_psum)
 
@@ -346,10 +365,23 @@ def _define_linear_ssm_decode_nki_kernel() -> Any:
         nisa.dma_copy(dst=next_state_hbm, src=next_state_f32)
         return out_hbm, next_state_hbm
 
-    return nki.jit(_linear_ssm_decode_kernel)
+    return nki.jit(compile_config=compile_cfg)(_linear_ssm_decode_kernel)
 
 
-linear_ssm_decode_nki: Any = _define_linear_ssm_decode_nki_kernel()
+def get_linear_ssm_decode_nki_kernel(
+    allocator_mode: AllocatorMode = AllocatorMode.COLORING,
+) -> Any:
+    """Return cached `@nki.jit(compile_config=...)` single-step Gated DeltaNet decode kernel."""
+    if not is_nki_sdk_available():
+        return None
+    if allocator_mode not in _LINEAR_SSM_KERNEL_CACHE:
+        _LINEAR_SSM_KERNEL_CACHE[allocator_mode] = _define_linear_ssm_decode_nki_kernel(
+            allocator_mode
+        )
+    return _LINEAR_SSM_KERNEL_CACHE[allocator_mode]
+
+
+linear_ssm_decode_nki: Any = get_linear_ssm_decode_nki_kernel(AllocatorMode.COLORING)
 
 
 def simulate_linear_ssm_decode_step(
@@ -359,16 +391,19 @@ def simulate_linear_ssm_decode_step(
     v: NDArray[np.float32],
     alpha: float,
     beta: float,
+    *,
+    allocator_mode: AllocatorMode = AllocatorMode.COLORING,
 ) -> tuple[NDArray[np.float32], NDArray[np.float32]]:
-    """Run real `nki.simulate` for `linear_ssm_decode_nki`. Requires official NKI SDK."""
-    if not is_nki_sdk_available() or linear_ssm_decode_nki is None:
+    """Run real `nki.simulate` for single-step Gated DeltaNet decode (`linear_ssm_decode_nki`)."""
+    kernel = get_linear_ssm_decode_nki_kernel(allocator_mode)
+    if not is_nki_sdk_available() or kernel is None:
         raise RuntimeError(
             "AWS Neuron NKI SDK (`nki.simulate`) is not installed in this environment."
         )
     nki = importlib.import_module("nki")
 
     d_k, d_v = state.shape
-    sim_fn = nki.simulate(linear_ssm_decode_nki)
+    sim_fn = nki.simulate(kernel)
     out, next_state = sim_fn(
         np.ascontiguousarray(state.astype(np.float32)),
         np.ascontiguousarray(q.reshape(d_k, 1).astype(np.float32)),

@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Gate 1 Linux x86_64 trn2 LNC=2 micro-kernel compilation harness.
+"""Gate 1 Linux x86_64 trn2 LNC=2 real `@nki.jit` kernel compiler harness.
 
-Compiles bounded clean-room representative Trainium2 micro-graphs directly with
-`neuronx-cc compile --framework XLA --target trn2 --lnc 2` (plus NKI 0.8+
-CompileConfig allocator check when available) and emits `build/neff/manifest.json`
-for `verify_neff_artifacts.py`.
+Compiles the real `@nki.jit` kernels defined in `src/nki_box/kernels/` directly through
+NKI's frontend tracer -> MLIR verifier -> BIR lowering -> `neuronx-cc` `.neff` emission
+with real `nki.compiler.CompileConfig` allocator selection (`Allocation.LINEAR` /
+`Allocation.COLORING`), and emits `build/neff/manifest.json` for `verify_neff_artifacts.py`.
 """
 
 from __future__ import annotations
@@ -22,36 +22,142 @@ import shutil
 import subprocess
 import sys
 import time
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-MICROKERNEL_SPECS: list[dict[str, Any]] = [
-    {
-        "kernel_id": "mxfp4_tile_dequant_matmul",
-        "description": "Bounded 128x128 tile MXFP4 dequantize + matmul micro-graph (bf16)",
-        "m": 128,
-        "k": 128,
-        "n": 128,
-        "opt_level": {"linear": "-O2", "coloring": "-O2"},
-    },
-    {
-        "kernel_id": "gqa_flash_attn_tile",
-        "description": "Bounded 128x64 GQA attention score + projection micro-graph (bf16)",
-        "m": 128,
-        "k": 64,
-        "n": 128,
-        "opt_level": {"linear": "-O2", "coloring": "-O2"},
-    },
-    {
-        "kernel_id": "fused_rmsnorm_fp8_quant",
-        "description": "Bounded 128x256 Fused RMSNorm + linear micro-graph (bf16)",
-        "m": 128,
-        "k": 256,
-        "n": 128,
-        "opt_level": {"linear": "-O2", "coloring": "-O2"},
-    },
-]
+import numpy as np
+
+from nki_box.contracts.kernel import AllocatorMode
+from nki_box.kernels.attn.flash_attn_gqa_split_kv import get_flash_attn_gqa_nki_kernel
+from nki_box.kernels.mxfp4.format_ocp import build_lut256_tables, quantize_to_mxfp4
+from nki_box.kernels.mxfp4.trn2_fused_moe_gemm import (
+    SBUF_PARTITIONS,
+    get_trn2_mxfp4_nki_kernel,
+)
+from nki_box.kernels.norm_quant.fused_rmsnorm_quant import get_fused_rmsnorm_quant_nki_kernel
+from nki_box.kernels.ssm.linear_ssm_decode import get_linear_ssm_decode_nki_kernel
+
+
+@dataclass(frozen=True, slots=True)
+class RealKernelCompileSpec:
+    """Descriptor binding a real `@nki.jit` kernel in `src/nki_box/kernels/` to concrete inputs."""
+
+    kernel_id: str
+    kernel_source: str
+    description: str
+    kernel_factory: Callable[[AllocatorMode], Any]
+    build_inputs: Callable[[], tuple[tuple[Any, ...], dict[str, Any]]]
+
+
+def _make_mxfp4_inputs(*, use_fp8_double_row: bool, use_scalar_alu_dequant: bool) -> tuple[tuple[Any, ...], dict[str, Any]]:
+    rng = np.random.default_rng(77)
+    m_dim = 64
+    k_dim = 256 if use_fp8_double_row else 128
+    n_dim = 256
+    x = rng.normal(0.0, 0.25, size=(m_dim, k_dim)).astype(np.float32)
+    w_mx = quantize_to_mxfp4(rng.normal(0.0, 0.25, size=(k_dim, n_dim)).astype(np.float32))
+    half_n = w_mx.packed.shape[1]
+    scales_expanded = np.repeat(w_mx.scales, 32, axis=0)[:k_dim, :]
+    scale_lo = np.ascontiguousarray(scales_expanded[:, :half_n].astype(np.uint32))
+    scale_hi = np.ascontiguousarray(scales_expanded[:, half_n:].astype(np.uint32))
+    w_packed_u32 = np.ascontiguousarray(w_mx.packed.astype(np.uint32))
+    x_t_f32 = np.ascontiguousarray(x.T.astype(np.float32))
+    tables = build_lut256_tables()
+    lut_lo_rep = np.broadcast_to(tables.lut_lo[None, :], (SBUF_PARTITIONS, 256)).copy()
+    lut_hi_rep = np.broadcast_to(tables.lut_hi[None, :], (SBUF_PARTITIONS, 256)).copy()
+    lut_e8m0_rep = np.broadcast_to(tables.lut_e8m0[None, :], (SBUF_PARTITIONS, 256)).copy()
+    return (
+        (
+            x_t_f32,
+            w_packed_u32,
+            scale_lo,
+            scale_hi,
+            lut_lo_rep,
+            lut_hi_rep,
+            lut_e8m0_rep,
+        ),
+        {
+            "use_fp8_double_row": use_fp8_double_row,
+            "use_scalar_alu_dequant": use_scalar_alu_dequant,
+        },
+    )
+
+
+def _make_rmsnorm_quant_inputs() -> tuple[tuple[Any, ...], dict[str, Any]]:
+    rng = np.random.default_rng(909)
+    x = np.ascontiguousarray(rng.normal(0.0, 1.5, size=(128, 256)).astype(np.float32))
+    w = rng.uniform(0.8, 1.2, size=(256,)).astype(np.float32)
+    w_rep = np.broadcast_to(w[None, :], (128, 256)).copy()
+    return ((x, w_rep), {"eps": 1e-6})
+
+
+def _make_flash_attn_gqa_inputs() -> tuple[tuple[Any, ...], dict[str, Any]]:
+    rng = np.random.default_rng(88)
+    q_t = np.ascontiguousarray(rng.normal(0.0, 0.3, size=(4, 64, 64)).astype(np.float32))
+    k_t = np.ascontiguousarray(rng.normal(0.0, 0.3, size=(2, 64, 128)).astype(np.float32))
+    v = np.ascontiguousarray(rng.normal(0.0, 0.3, size=(2, 128, 64)).astype(np.float32))
+    scale = float(1.0 / np.sqrt(64.0))
+    return ((q_t, k_t, v, scale), {"causal": True, "kv_block_size": 64})
+
+
+def _make_linear_ssm_decode_inputs() -> tuple[tuple[Any, ...], dict[str, Any]]:
+    rng = np.random.default_rng(777)
+    state = np.ascontiguousarray(rng.normal(0.0, 0.1, size=(128, 128)).astype(np.float32))
+    q = np.ascontiguousarray(rng.normal(0.0, 0.2, size=(128, 1)).astype(np.float32))
+    k = np.ascontiguousarray(rng.normal(0.0, 0.1, size=(128, 1)).astype(np.float32))
+    v = np.ascontiguousarray(rng.normal(0.0, 0.2, size=(128, 1)).astype(np.float32))
+    return ((state, q, k, v, 0.95, 0.25), {})
+
+
+REAL_KERNEL_SPECS: tuple[RealKernelCompileSpec, ...] = (
+    RealKernelCompileSpec(
+        kernel_id="trn2_mxfp4_fused_gemm_bf16",
+        kernel_source="nki_box.kernels.mxfp4.trn2_fused_moe_gemm:_trn2_mxfp4_fused_gemm_kernel",
+        description="Real @nki.jit MXFP4 LUT256 + BF16 TensorE GEMM (M=64, K=128, N=256)",
+        kernel_factory=get_trn2_mxfp4_nki_kernel,
+        build_inputs=lambda: _make_mxfp4_inputs(
+            use_fp8_double_row=False, use_scalar_alu_dequant=False
+        ),
+    ),
+    RealKernelCompileSpec(
+        kernel_id="trn2_mxfp4_fused_gemm_fp8_double_row",
+        kernel_source="nki_box.kernels.mxfp4.trn2_fused_moe_gemm:_trn2_mxfp4_fused_gemm_kernel",
+        description="Real @nki.jit MXFP4 LUT256 + FP8 double_row TensorE GEMM (M=64, K=256, N=256)",
+        kernel_factory=get_trn2_mxfp4_nki_kernel,
+        build_inputs=lambda: _make_mxfp4_inputs(
+            use_fp8_double_row=True, use_scalar_alu_dequant=False
+        ),
+    ),
+    RealKernelCompileSpec(
+        kernel_id="fused_rmsnorm_quant",
+        kernel_source="nki_box.kernels.norm_quant.fused_rmsnorm_quant:_fused_rmsnorm_quant_kernel",
+        description="Real @nki.jit Fused RMSNorm + dynamic FP8 quant in SBUF (128x256)",
+        kernel_factory=get_fused_rmsnorm_quant_nki_kernel,
+        build_inputs=_make_rmsnorm_quant_inputs,
+    ),
+    RealKernelCompileSpec(
+        kernel_id="flash_attn_gqa_causal_tiled",
+        kernel_source="nki_box.kernels.attn.flash_attn_gqa_split_kv:_flash_attn_gqa_split_kv_kernel",
+        description="Real @nki.jit tiled multi-head GQA causal FlashAttention (H_q=4, H_kv=2, S_q=64, S_kv=128, D=64)",
+        kernel_factory=get_flash_attn_gqa_nki_kernel,
+        build_inputs=_make_flash_attn_gqa_inputs,
+    ),
+    RealKernelCompileSpec(
+        kernel_id="linear_ssm_decode_deltanet",
+        kernel_source="nki_box.kernels.ssm.linear_ssm_decode:_linear_ssm_decode_kernel",
+        description="Real @nki.jit single-step Gated DeltaNet decode (D_k=128, D_v=128)",
+        kernel_factory=get_linear_ssm_decode_nki_kernel,
+        build_inputs=_make_linear_ssm_decode_inputs,
+    ),
+)
+
+ALLOCATOR_MODE_BY_NAME: dict[str, AllocatorMode] = {
+    "linear": AllocatorMode.LINEAR,
+    "coloring": AllocatorMode.COLORING,
+}
 
 
 def detect_compiler_version(compiler_bin: str) -> str:
@@ -65,19 +171,6 @@ def detect_compiler_version(compiler_bin: str) -> str:
     return output.splitlines()[0] if output else "unknown"
 
 
-def parse_sbuf_spill_bytes(compiler_log: str) -> int:
-    """Extract SBUF spill byte count from neuronx-cc stderr/stdout logs."""
-    patterns = (
-        re.compile(r"sbuf[_\s]+spill(?:ed)?[_\s]*bytes?\s*[:=]\s*(\d+)", re.IGNORECASE),
-        re.compile(r"total\s+spill\s+size\s*[:=]\s*(\d+)\s*B", re.IGNORECASE),
-    )
-    for pat in patterns:
-        match = pat.search(compiler_log)
-        if match:
-            return int(match.group(1))
-    return 0
-
-
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as fh:
@@ -86,136 +179,281 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def build_stablehlo_mlir(kernel_id: str, m: int, k: int, n: int) -> str:
-    """Generate a valid StableHLO MLIR text module for bounded trn2 matmul + elementwise tile."""
+def extract_sbuf_spill_from_logs(
+    artifacts_dir: Path,
+) -> tuple[int | None, str, str | None, list[str]]:
+    """Inspect real `neuronx-cc` log files in `artifacts_dir` for SBUF spill byte reports.
+
+    Returns `(spill_bytes, evidence_summary, ncc_log_path, matched_spill_lines)`.
+    Never fabricates `0` if no `neuronx-cc` compiler log file exists.
+    """
+    candidates = [
+        artifacts_dir / "log-neuron-cc.txt",
+        *sorted(artifacts_dir.rglob("log-neuron-cc*.txt")),
+        *sorted(artifacts_dir.rglob("*neuron*cc*.log")),
+    ]
+    seen: set[Path] = set()
+    log_files: list[Path] = []
+    for p in candidates:
+        if p.is_file() and p not in seen:
+            seen.add(p)
+            log_files.append(p)
+
+    if not log_files:
+        return None, "missing log-neuron-cc.txt in artifacts_dir", None, []
+
+    primary_log = log_files[0]
+    combined = "\n".join(p.read_text(encoding="utf-8", errors="replace") for p in log_files)
+    matched_lines = [
+        line.strip()
+        for line in combined.splitlines()
+        if re.search(r"\bspill", line, re.IGNORECASE)
+    ]
+
+    byte_patterns = (
+        re.compile(r"sbuf[_\s]+spill(?:ed)?[_\s]*bytes?\s*[:=]\s*(\d+)", re.IGNORECASE),
+        re.compile(r"total\s+(?:sbuf\s+)?spill\s+size\s*[:=]\s*(\d+)\s*(?:B|bytes?)\b", re.IGNORECASE),
+        re.compile(r"spilled\s+(\d+)\s*(?:B|bytes?)\b", re.IGNORECASE),
+        re.compile(r"spill\s*[:=]\s*(\d+)\s*(?:B|bytes?)\b", re.IGNORECASE),
+    )
+    kib_patterns = (
+        re.compile(r"(?:sbuf\s+)?spill(?:ed)?[^\n]*?(\d+(?:\.\d+)?)\s*(?:KB|KiB)\b", re.IGNORECASE),
+    )
+    mib_patterns = (
+        re.compile(r"(?:sbuf\s+)?spill(?:ed)?[^\n]*?(\d+(?:\.\d+)?)\s*(?:MB|MiB)\b", re.IGNORECASE),
+    )
+
+    total_bytes = 0
+    found_numeric = False
+    for pat in byte_patterns:
+        for m in pat.finditer(combined):
+            total_bytes = max(total_bytes, int(m.group(1)))
+            found_numeric = True
+    if not found_numeric:
+        for pat in kib_patterns:
+            for m in pat.finditer(combined):
+                total_bytes = max(total_bytes, int(round(float(m.group(1)) * 1024)))
+                found_numeric = True
+    if not found_numeric:
+        for pat in mib_patterns:
+            for m in pat.finditer(combined):
+                total_bytes = max(total_bytes, int(round(float(m.group(1)) * 1024 * 1024)))
+                found_numeric = True
+
+    if found_numeric:
+        return (
+            total_bytes,
+            f"parsed {total_bytes} B from {primary_log.name}",
+            str(primary_log),
+            matched_lines[:20],
+        )
+
+    # Check for explicit non-zero spill counter lines without byte units
+    nonzero_spill_warning = any(
+        re.search(r"(?:spilled|spill_size|num_spills)\s*[:=]?\s*[1-9]", ln, re.IGNORECASE)
+        for ln in matched_lines
+    )
+    if nonzero_spill_warning:
+        return (
+            None,
+            f"non-zero spill indicator without byte count in {primary_log.name}",
+            str(primary_log),
+            matched_lines[:20],
+        )
+
     return (
-        f"module @{kernel_id} {{\n"
-        f"  func.func public @main(\n"
-        f"    %arg0: tensor<{m}x{k}xbf16>,\n"
-        f"    %arg1: tensor<{k}x{n}xbf16>,\n"
-        f"    %arg2: tensor<{m}x{n}xbf16>\n"
-        f"  ) -> tensor<{m}x{n}xbf16> {{\n"
-        f"    %0 = stablehlo.dot_general %arg0, %arg1, contracting_dims = [1] x [0] : "
-        f"(tensor<{m}x{k}xbf16>, tensor<{k}x{n}xbf16>) -> tensor<{m}x{n}xbf16>\n"
-        f"    %1 = stablehlo.add %0, %arg2 : tensor<{m}x{n}xbf16>\n"
-        f"    func.return %1 : tensor<{m}x{n}xbf16>\n"
-        f"  }}\n"
-        f"}}\n"
+        0,
+        f"{primary_log.name} present ({primary_log.stat().st_size} B, 0 spill entries)",
+        str(primary_log),
+        matched_lines[:20],
     )
 
 
-def probe_nki_compile_config(allocator: str) -> str:
-    """Verify NKI 0.8+ CompileConfig(allocation=Allocation.<MODE>) importability when present."""
-    try:
-        from nki.compiler import Allocation, CompileConfig  # type: ignore[import-not-found]
-
-        alloc_attr = allocator.upper()
-        alloc_val = getattr(Allocation, alloc_attr, None)
-        if alloc_val is not None:
-            _ = CompileConfig(allocation=alloc_val)
-            return f"nki.compiler.CompileConfig(Allocation.{alloc_attr})=OK"
-        return f"nki.compiler.Allocation.{alloc_attr}=unavailable"
-    except Exception as exc:
-        return f"nki.compiler probe skipped: {type(exc).__name__}: {exc}"
-
-
-def compile_single_kernel(
-    compiler_bin: str,
-    kernel_spec: dict[str, Any],
-    allocator: str,
+def compile_real_nki_kernel(
+    spec: RealKernelCompileSpec,
+    allocator_name: str,
     output_dir: Path,
     target: str,
     lnc: int,
 ) -> dict[str, Any]:
-    kernel_id = str(kernel_spec["kernel_id"])
-    m = int(kernel_spec["m"])
-    k = int(kernel_spec["k"])
-    n = int(kernel_spec["n"])
-    mlir_path = output_dir / f"{kernel_id}_{target}_lnc{lnc}_{allocator}.mlir"
-    neff_path = output_dir / f"{kernel_id}_{target}_lnc{lnc}_{allocator}.neff"
-    log_path = output_dir / f"{kernel_id}_{target}_lnc{lnc}_{allocator}.compile.log"
+    """Compile one real `@nki.jit` kernel through NKI MLIR verifier -> BIR -> `neuronx-cc` `.neff`."""
+    allocator_mode = ALLOCATOR_MODE_BY_NAME[allocator_name]
+    kernel_dir = (output_dir / f"{spec.kernel_id}_{target}_lnc{lnc}_{allocator_name}").resolve()
+    if kernel_dir.exists():
+        shutil.rmtree(kernel_dir)
+    kernel_dir.mkdir(parents=True, exist_ok=True)
 
-    mlir_path.write_text(build_stablehlo_mlir(kernel_id, m, k, n), encoding="utf-8")
-    nki_probe_note = probe_nki_compile_config(allocator)
+    neff_path = (output_dir / f"{spec.kernel_id}_{target}_lnc{lnc}_{allocator_name}.neff").resolve()
+    summary_log_path = (
+        output_dir / f"{spec.kernel_id}_{target}_lnc{lnc}_{allocator_name}.compile.log"
+    ).resolve()
 
-    cmd = [
-        compiler_bin,
-        "compile",
-        str(mlir_path),
-        "--framework",
-        "XLA",
-        "--target",
-        target,
-        "--lnc",
-        str(lnc),
-        "--auto-cast=none",
-        "--optlevel",
-        "2" if allocator == "linear" else "1",
-        "--output",
-        str(neff_path),
-    ]
+    # Never allow NKI_SIMULATOR to hijack compilation
+    os.environ.pop("NKI_SIMULATOR", None)
+    os.environ["NEURON_PLATFORM_TARGET_OVERRIDE"] = target
+    os.environ["NEURON_LOGICAL_NC_CONFIG"] = str(lnc)
 
-    env = os.environ.copy()
-    env["NEURON_PLATFORM_TARGET_OVERRIDE"] = target
-    env["NEURON_LOGICAL_NC_CONFIG"] = str(lnc)
+    compiled_mod = importlib.import_module("nki.framework.compiled")
+    kernel_mod = importlib.import_module("nki.framework.kernel")
+    ncc_mod = importlib.import_module("nki.compiler.ncc_driver")
+
+    standalone_cls = compiled_mod.StandaloneKernel
+    compile_kernel_to_nir = compiled_mod.compile_kernel_to_nir
+    set_active_top_level_kernel = kernel_mod._set_active_top_level_kernel
+    compile_bir_to_neff = ncc_mod.compile_bir_to_neff
+    effective_pipeline_options = ncc_mod.effective_pipeline_options
 
     t0 = time.monotonic()
-    proc = subprocess.run(
-        cmd,
-        check=False,
-        capture_output=True,
-        text=True,
-        env=env,
-    )
-    elapsed_sec = round(time.monotonic() - t0, 3)
-    combined_log = f"[nki_probe] {nki_probe_note}\n[cmd] {' '.join(cmd)}\n{proc.stdout}\n{proc.stderr}"
-    log_path.write_text(combined_log, encoding="utf-8")
-
-    if proc.returncode != 0 or not neff_path.is_file():
+    kernel_obj = spec.kernel_factory(allocator_mode)
+    if kernel_obj is None:
         return {
-            "kernel_id": kernel_id,
-            "allocator": allocator,
+            "kernel_id": spec.kernel_id,
+            "kernel_source": spec.kernel_source,
+            "allocator": allocator_name,
             "target": target,
             "lnc": lnc,
             "status": "failed",
-            "returncode": proc.returncode,
+            "compile_seconds": round(time.monotonic() - t0, 3),
+            "error": "Kernel factory returned None (NKI SDK unavailable).",
+        }
+
+    args, kwargs = spec.build_inputs()
+    try:
+        standalone = kernel_obj._to_subclass(
+            standalone_cls,
+            target=target,
+            artifacts_dir=str(kernel_dir),
+        )
+        frontend = standalone._frontend_cls(enable_backend_opt=standalone._enable_backend_opt)
+        bound_inputs = standalone._bind_args(args, kwargs)
+        compile_opts = replace(
+            standalone._compile_opts(),
+            target=target,
+            lnc=lnc,
+            artifacts_dir=str(kernel_dir),
+            output_path=str(neff_path),
+        )
+        pipeline_opts = list(effective_pipeline_options(compile_opts))
+        compile_mode = getattr(compile_opts, "compile_mode", None)
+
+        with set_active_top_level_kernel(standalone):
+            nir = compile_kernel_to_nir(
+                standalone,
+                inputs=bound_inputs,
+                compile_opts=compile_opts,
+                frontend=frontend,
+                enable_cache=False,
+            )
+            compiled = compile_bir_to_neff(
+                compile_opts,
+                nir,
+                input_arrays=[],
+                argument_names=[s.name for s in nir.descriptor.input_specs],
+                output_arg_names=[s.name for s in nir.descriptor.output_specs],
+            )
+    except Exception as exc:
+        elapsed_sec = round(time.monotonic() - t0, 3)
+        err_text = f"{type(exc).__name__}: {exc}"
+        summary_log_path.write_text(
+            f"[kernel_id] {spec.kernel_id}\n"
+            f"[kernel_source] {spec.kernel_source}\n"
+            f"[allocator] {allocator_name}\n"
+            f"[status] FAILED\n"
+            f"[error]\n{err_text}\n",
+            encoding="utf-8",
+        )
+        return {
+            "kernel_id": spec.kernel_id,
+            "kernel_source": spec.kernel_source,
+            "allocator": allocator_name,
+            "target": target,
+            "lnc": lnc,
+            "status": "failed",
             "compile_seconds": elapsed_sec,
             "neff_path": str(neff_path),
-            "log_path": str(log_path),
-            "error_tail": combined_log.strip()[-800:],
+            "log_path": str(summary_log_path),
+            "error_tail": err_text[-1600:],
+        }
+
+    elapsed_sec = round(time.monotonic() - t0, 3)
+    mlir_path = kernel_dir / "module.mlir"
+    spill_bytes, spill_evidence, ncc_log_path, spill_lines = extract_sbuf_spill_from_logs(
+        kernel_dir
+    )
+    bir_allocation = getattr(nir, "allocation", None)
+    actual_neff = Path(getattr(compiled, "neff_path", str(neff_path)))
+
+    summary_lines = [
+        f"[kernel_id] {spec.kernel_id}",
+        f"[kernel_source] {spec.kernel_source}",
+        f"[description] {spec.description}",
+        f"[target] {target} lnc={lnc} allocator={allocator_name}",
+        f"[compile_mode] {compile_mode}",
+        f"[bir_allocation] {bir_allocation}",
+        f"[effective_pipeline_options] {pipeline_opts}",
+        f"[mlir_path] {mlir_path} (exists={mlir_path.is_file()}, bytes={mlir_path.stat().st_size if mlir_path.is_file() else 0})",
+        f"[neff_path] {actual_neff} (exists={actual_neff.is_file()}, bytes={actual_neff.stat().st_size if actual_neff.is_file() else 0})",
+        f"[ncc_log_path] {ncc_log_path}",
+        f"[sbuf_spill_bytes] {spill_bytes} ({spill_evidence})",
+        f"[spill_log_lines] {spill_lines}",
+        f"[timings_sec] total={elapsed_sec} frontend={round(getattr(compiled, 'frontend_time', 0.0), 3)} "
+        f"mlir={round(getattr(compiled, 'mlir_time', 0.0), 3)} ncc={round(getattr(compiled, 'neuronx_cc_time', 0.0), 3)}",
+    ]
+    summary_log_path.write_text("\n".join(summary_lines) + "\n", encoding="utf-8")
+
+    if not actual_neff.is_file() or actual_neff.stat().st_size == 0:
+        return {
+            "kernel_id": spec.kernel_id,
+            "kernel_source": spec.kernel_source,
+            "allocator": allocator_name,
+            "target": target,
+            "lnc": lnc,
+            "status": "failed",
+            "compile_seconds": elapsed_sec,
+            "neff_path": str(actual_neff),
+            "log_path": str(summary_log_path),
+            "error_tail": f"Expected compiled NEFF artifact missing or empty at {actual_neff}",
         }
 
     return {
-        "kernel_id": kernel_id,
-        "allocator": allocator,
+        "kernel_id": spec.kernel_id,
+        "kernel_source": spec.kernel_source,
+        "description": spec.description,
+        "allocator": allocator_name,
+        "compile_mode": compile_mode,
+        "bir_allocation_reported": bir_allocation,
+        "effective_pipeline_options": pipeline_opts,
         "target": target,
         "lnc": lnc,
         "status": "compiled",
-        "returncode": 0,
         "compile_seconds": elapsed_sec,
-        "neff_path": str(neff_path),
-        "neff_bytes": neff_path.stat().st_size,
-        "sha256": sha256_file(neff_path),
-        "sbuf_spill_bytes": parse_sbuf_spill_bytes(combined_log),
-        "nki_compile_config_probe": nki_probe_note,
-        "log_path": str(log_path),
+        "mlir_path": str(mlir_path),
+        "mlir_bytes": mlir_path.stat().st_size if mlir_path.is_file() else 0,
+        "neff_path": str(actual_neff),
+        "neff_bytes": actual_neff.stat().st_size,
+        "sha256": sha256_file(actual_neff),
+        "ncc_log_path": ncc_log_path,
+        "sbuf_spill_bytes": spill_bytes,
+        "sbuf_spill_evidence": spill_evidence,
+        "spill_log_lines": spill_lines,
+        "log_path": str(summary_log_path),
     }
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Compile bounded trn2 LNC=2 micro-kernels via neuronx-cc and emit manifest.json."
+        description="Compile real @nki.jit kernels from src/nki_box/kernels/ to trn2 LNC=2 .neff."
     )
     parser.add_argument(
         "--allocators",
         default="linear,coloring",
-        help="Comma-separated list of allocator matrix variants (default: linear,coloring).",
+        help="Comma-separated real CompileConfig allocators (linear,coloring).",
     )
     parser.add_argument(
         "--output-dir",
         type=Path,
         default=Path("build/neff"),
-        help="Directory to write compiled .neff files and manifest.json.",
+        help="Directory to write compiled .neff files, MLIR dumps, logs, and manifest.json.",
     )
     parser.add_argument("--target", default="trn2", choices=("trn1", "trn2", "trn3"))
     parser.add_argument("--lnc", type=int, default=2, choices=(1, 2))
@@ -227,50 +465,75 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     allocators = [a.strip() for a in args.allocators.split(",") if a.strip()]
+    unknown_allocs = [a for a in allocators if a not in ALLOCATOR_MODE_BY_NAME]
+    if unknown_allocs:
+        print(
+            f"[compile_trn2_microkernels] Unsupported allocators: {unknown_allocs}. "
+            f"Valid: {sorted(ALLOCATOR_MODE_BY_NAME)}",
+            file=sys.stderr,
+        )
+        return 2
+
     host_system = platform.system()
     host_machine = platform.machine()
     compiler_bin = shutil.which("neuronx-cc")
-    has_nki = (
-        importlib.util.find_spec("nki") is not None
-        or importlib.util.find_spec("neuronxcc") is not None
-    )
+    has_nki = importlib.util.find_spec("nki") is not None
+    has_neuronxcc = importlib.util.find_spec("neuronxcc") is not None
 
-    if host_system != "Linux" or host_machine not in ("x86_64", "AMD64") or not compiler_bin or not has_nki:
+    if (
+        host_system != "Linux"
+        or host_machine not in ("x86_64", "AMD64")
+        or not compiler_bin
+        or not has_nki
+        or not has_neuronxcc
+    ):
         reason = (
-            f"AWS Neuron compiler unavailable on host={host_system}/{host_machine} "
-            f"(neuronx-cc={compiler_bin or 'missing'}, nki_module={'present' if has_nki else 'missing'}). "
+            f"AWS Neuron NKI compiler unavailable on host={host_system}/{host_machine} "
+            f"(neuronx-cc={compiler_bin or 'missing'}, "
+            f"nki={'present' if has_nki else 'missing'}, "
+            f"neuronxcc={'present' if has_neuronxcc else 'missing'}). "
             "Run on Linux x86_64 with requirements-neuron-linux-x86_64.txt installed."
         )
-        print(f"[compile_trn2_microkernels] SKIPPED/BLOCKED: {reason}", file=sys.stderr)
+        print(f"[compile_trn2_microkernels] BLOCKED: {reason}", file=sys.stderr)
         return 0 if args.allow_skip_no_sdk else 2
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
     compiler_version = detect_compiler_version(compiler_bin)
+    nki_mod = importlib.import_module("nki")
+    nki_version = str(getattr(nki_mod, "__version__", "unknown"))
+
     artifacts: list[dict[str, Any]] = []
     failures = 0
 
-    for spec in MICROKERNEL_SPECS:
+    for spec in REAL_KERNEL_SPECS:
         for alloc in allocators:
-            record = compile_single_kernel(
-                compiler_bin, spec, alloc, args.output_dir, args.target, args.lnc
-            )
+            record = compile_real_nki_kernel(spec, alloc, args.output_dir, args.target, args.lnc)
             artifacts.append(record)
             if record["status"] != "compiled":
                 failures += 1
                 print(
-                    f"[compile_trn2_microkernels] FAILED {spec['kernel_id']}[{alloc}] "
-                    f"rc={record['returncode']}:\n{record.get('error_tail', '')}",
+                    f"[compile_trn2_microkernels] FAILED {spec.kernel_id}[{alloc}]:\n"
+                    f"{record.get('error_tail', record.get('error', 'unknown error'))}",
                     file=sys.stderr,
+                )
+            else:
+                print(
+                    f"[compile_trn2_microkernels] OK {spec.kernel_id}[{alloc}] "
+                    f"mode={record['compile_mode']} bir_alloc={record['bir_allocation_reported']} "
+                    f"neff={record['neff_bytes']}B spill={record['sbuf_spill_bytes']}B "
+                    f"({record['sbuf_spill_evidence']})"
                 )
 
     manifest = {
-        "schema_version": "1.0",
+        "schema_version": "2.0",
+        "compilation_pipeline": "nki_real_jit_to_mlir_bir_neff",
         "generated_utc": datetime.now(UTC).isoformat(),
         "host_platform": f"{host_system}-{host_machine}",
         "target": args.target,
         "lnc": args.lnc,
         "compiler_bin": compiler_bin,
         "compiler_version": compiler_version,
+        "nki_version": nki_version,
         "allocators_requested": allocators,
         "total_artifacts": len(artifacts),
         "failed_artifacts": failures,
@@ -279,24 +542,9 @@ def main(argv: list[str] | None = None) -> int:
     manifest_path = args.output_dir / "manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     print(
-        f"[compile_trn2_microkernels] compiler='{compiler_version}' "
+        f"[compile_trn2_microkernels] compiler='{compiler_version}' nki='{nki_version}' "
         f"compiled={len(artifacts) - failures}/{len(artifacts)} manifest={manifest_path}"
     )
-    if failures > 0:
-        help_proc = subprocess.run(
-            [compiler_bin, "compile", "--help"],
-            check=False,
-            capture_output=True,
-            text=True,
-        )
-        print("[diagnostic] neuronx-cc compile --help:\n" + (help_proc.stdout or help_proc.stderr)[:3000], file=sys.stderr)
-        try:
-            nki_mod = importlib.import_module("nki")
-            nkc_mod = importlib.import_module("nki.compiler")
-            print(f"[diagnostic] dir(nki)={sorted(dir(nki_mod))}", file=sys.stderr)
-            print(f"[diagnostic] dir(nki.compiler)={sorted(dir(nkc_mod))}", file=sys.stderr)
-        except Exception as diag_exc:
-            print(f"[diagnostic] nki inspect error: {diag_exc}", file=sys.stderr)
     return 0 if failures == 0 else 1
 
 

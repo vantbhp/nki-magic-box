@@ -87,9 +87,54 @@ jobs:
             --ignore=tests/silicon_parity \
             -q
 
-  nki-cpu-sim-and-compile-trn2:
-    name: "3. NKI CPU-Sim & trn2 LNC=2 Compile"
-    runs-on: ubuntu-24.04
+  nki-sim:
+    name: "3a. NKI CPU Simulation (nki.simulate)"
+    runs-on: ubuntu-latest
+    needs: [lint-security]
+    env:
+      NEURON_PLATFORM_TARGET_OVERRIDE: trn2
+      NEURON_LOGICAL_NC_CONFIG: "2"
+      NKI_SIMULATOR: "1"
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Disk & RSS capacity guard
+        run: |
+          echo "=== Initial Runner Disk & Memory ==="
+          df -h /
+          free -h
+          AVAIL_KB=$(df --output=avail / | tail -n 1 | tr -d ' ')
+          if [ "$AVAIL_KB" -lt 20971520 ]; then
+            echo "Free disk < 20 GiB; reclaiming unused preinstalled SDK caches..."
+            sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL || true
+            df -h /
+          fi
+
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.11 & sync base environment
+        run: uv python install 3.11 && uv sync --python 3.11 --locked --extra dev
+
+      - name: Install CPU-only PyTorch + AWS Neuron SDK (assert 0 nvidia/CUDA pkgs)
+        run: |
+          uv pip install --no-cache --index-url https://download.pytorch.org/whl/cpu "torch>=2.10.0"
+          uv pip install --no-cache --extra-index-url https://pip.repos.neuron.amazonaws.com --index-strategy unsafe-best-match "neuronx-cc==2.*" "nki>=0.8.0"
+          echo "=== Verifying 0 nvidia-* / CUDA packages ==="
+          if uv pip list | grep -iE '^(nvidia-|torch-cuda|cupy|triton)'; then
+            echo "ERROR: Unexpected GPU/CUDA package detected on CPU-only Gate 1 runner!" >&2
+            exit 1
+          fi
+          uv run --no-sync python -c "import nki, torch; print('torch:', torch.__version__, 'nki:', getattr(nki, '__version__', 'installed'))"
+
+      - name: Run NKI CPU Simulation Suite (NKI_SIMULATOR=1, zero silent fallback)
+        run: |
+          NKI_SIMULATOR=1 uv run --no-sync pytest tests/sim -v
+
+  nki-compile:
+    name: "3b. NKI Real Kernel Compile (trn2 LNC=2 .neff)"
+    runs-on: ubuntu-latest
     needs: [lint-security]
     env:
       NEURON_PLATFORM_TARGET_OVERRIDE: trn2
@@ -128,8 +173,8 @@ jobs:
 
       - name: Install CPU-only PyTorch + AWS Neuron SDK (assert 0 nvidia/CUDA pkgs)
         run: |
-          uv pip install --no-cache --index-url https://download.pytorch.org/whl/cpu "torch>=2.5.0"
-          uv pip install --no-cache --extra-index-url https://pip.repos.neuron.amazonaws.com --index-strategy unsafe-best-match "neuronx-cc==2.*" "nki"
+          uv pip install --no-cache --index-url https://download.pytorch.org/whl/cpu "torch>=2.10.0"
+          uv pip install --no-cache --extra-index-url https://pip.repos.neuron.amazonaws.com --index-strategy unsafe-best-match "neuronx-cc==2.*" "nki>=0.8.0"
           echo "=== Verifying 0 nvidia-* / CUDA packages ==="
           if uv pip list | grep -iE '^(nvidia-|torch-cuda|cupy|triton)'; then
             echo "ERROR: Unexpected GPU/CUDA package detected on CPU-only Gate 1 runner!" >&2
@@ -139,11 +184,7 @@ jobs:
           uv run --no-sync python -c "import nki, torch; print('torch:', torch.__version__, 'nki:', getattr(nki, '__version__', 'installed'))"
           free -h
 
-      - name: Run NKI CPU Simulation (nki.simulate & nki.multi_rank_simulate)
-        run: |
-          uv run --no-sync pytest -m nki_sdk -v
-
-      - name: Compile bounded trn2 LNC=2 micro-kernels (linear + coloring allocators)
+      - name: Compile real @nki.jit kernels (trn2 LNC=2, linear + coloring CompileConfig)
         run: |
           PATH="${PWD}/.venv/bin:${PATH}" uv run --no-sync python scripts/ci/compile_trn2_microkernels.py \
             --allocators linear,coloring \
@@ -151,7 +192,7 @@ jobs:
             --lnc 2 \
             --output-dir build/neff
 
-      - name: Verify .neff artifact integrity & 0 B SBUF spill budget
+      - name: Verify real NKI .neff artifacts, MLIR dumps & SBUF spill budget
         run: |
           uv run --no-sync python scripts/ci/verify_neff_artifacts.py \
             --manifest build/neff/manifest.json \
@@ -159,13 +200,15 @@ jobs:
             --required-allocators linear,coloring
           free -h
 
-      - name: Upload trn2 .neff manifest & logs artifact
+      - name: Upload trn2 real NKI .neff manifest, MLIR dumps & compiler logs
         uses: actions/upload-artifact@v7
         with:
           name: gate1-trn2-neff-manifest
           path: |
             build/neff/manifest.json
             build/neff/*.compile.log
+            build/neff/**/module.mlir
+            build/neff/**/log-neuron-cc.txt
           retention-days: 14
 
   gateway-api-tests:
@@ -219,7 +262,8 @@ jobs:
     needs:
       - lint-security
       - unit-planner-archetypes
-      - nki-cpu-sim-and-compile-trn2
+      - nki-sim
+      - nki-compile
       - gateway-api-tests
       - dashboard-build-smoke
     steps:
@@ -268,7 +312,8 @@ jobs:
               "verified_jobs": [
                   "lint-security",
                   "unit-planner-archetypes",
-                  "nki-cpu-sim-and-compile-trn2",
+                  "nki-sim",
+                  "nki-compile",
                   "gateway-api-tests",
                   "dashboard-build-smoke",
               ],

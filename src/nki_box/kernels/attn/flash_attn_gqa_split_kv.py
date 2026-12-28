@@ -1,5 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Primitive #2: FlashAttention GQA Split-KV (Global, Sliding Window, FP8 KV, MLA Absorption)."""
+"""Primitive #2: Tiled GQA FlashAttention (Causal, Online Softmax) & Split-KV / MLA Oracles.
+
+Kernel scope boundary:
+  - `_flash_attn_gqa_split_kv_kernel` (`@nki.jit`) implements single-core tiled FlashAttention
+    across K/V sequence blocks (`kv_block_size <= 128`) with online log-sum-exp softmax,
+    GQA head-group mapping (`H_q % H_kv == 0`), and `nisa.affine_select` causal masking.
+  - Multi-split Split-KV cross-core LSE reduction (`num_kv_splits > 1`), sliding-window masking,
+    FP8 KV quantization, and MLA low-rank absorption are implemented in the NumPy reference
+    oracles below; cross-core Split-KV reduction is a separate reduction stage / host boundary
+    outside the single-core SBUF kernel.
+"""
 
 from __future__ import annotations
 
@@ -11,7 +21,9 @@ from typing import Any, Literal
 import numpy as np
 from numpy.typing import NDArray
 
-from nki_box.kernels.dispatch import is_nki_sdk_available
+from nki_box.contracts.hardware import SiliconGen
+from nki_box.contracts.kernel import AllocatorMode
+from nki_box.kernels.dispatch import build_compile_config, is_nki_sdk_available
 
 FP8_E4M3FN_MAX = 448.0
 
@@ -323,84 +335,326 @@ def reference_mla_unabsorbed_attention(
     return np.asarray(out, dtype=np.float32)
 
 
-def _define_flash_attn_nki_kernel() -> Any:
-    """Construct the real `@nki.jit` FlashAttention GQA Split-KV kernel when NKI SDK is present."""
+_FLASH_ATTN_KERNEL_CACHE: dict[AllocatorMode, Any] = {}
+
+
+def _define_flash_attn_nki_kernel(
+    allocator_mode: AllocatorMode = AllocatorMode.COLORING,
+) -> Any:
+    """Construct `@nki.jit(compile_config=...)` tiled GQA FlashAttention kernel with causal mask."""
     if not is_nki_sdk_available():
         return None
 
     nki = importlib.import_module("nki")
     nisa = importlib.import_module("nki.isa")
     nl = importlib.import_module("nki.language")
+    compile_cfg = build_compile_config(allocator_mode, target=SiliconGen.TRN2)
 
     def _flash_attn_gqa_split_kv_kernel(
         q_t_hbm: Any,
         k_t_hbm: Any,
         v_hbm: Any,
         scale: float,
+        causal: bool = True,
+        kv_block_size: int = 64,
     ) -> Any:
-        """Tiled FlashAttention kernel (`Q_T[D, S_q]`, `K_T[D, S_kv]`, `V[S_kv, D]`) in NKI 0.8.1."""
-        head_dim, s_q = q_t_hbm.shape
-        _, s_kv = k_t_hbm.shape
+        """Single-core tiled GQA FlashAttention kernel with online softmax & causal mask (NKI 0.8.1).
 
-        q_t_f32_sb = nl.ndarray((head_dim, s_q), dtype=nl.float32, buffer=nl.sbuf)
-        k_t_f32_sb = nl.ndarray((head_dim, s_kv), dtype=nl.float32, buffer=nl.sbuf)
-        v_f32_sb = nl.ndarray((s_kv, head_dim), dtype=nl.float32, buffer=nl.sbuf)
-        nisa.dma_copy(dst=q_t_f32_sb, src=q_t_hbm)
-        nisa.dma_copy(dst=k_t_f32_sb, src=k_t_hbm)
-        nisa.dma_copy(dst=v_f32_sb, src=v_hbm)
+        Implements:
+          - GQA head-group mapping: `H_q` query heads share `H_kv` KV heads (`H_q % H_kv == 0`).
+          - K/V block tiling: streams K/V chunks of length `kv_block_size <= 128` through SBUF
+            with FlashAttention online max / sum / output rescaling.
+          - Causal masking: right-aligned (`query_pos = S_kv - S_q + q_idx`, valid iff
+            `key_pos <= query_pos`) via GpSimd `nisa.affine_select` + compile-time upper-triangle
+            block skip.
 
-        q_t_sb = nl.ndarray((head_dim, s_q), dtype=nl.bfloat16, buffer=nl.sbuf)
-        k_t_sb = nl.ndarray((head_dim, s_kv), dtype=nl.bfloat16, buffer=nl.sbuf)
-        v_sb = nl.ndarray((s_kv, head_dim), dtype=nl.bfloat16, buffer=nl.sbuf)
-        nisa.tensor_copy(dst=q_t_sb, src=q_t_f32_sb)
-        nisa.tensor_copy(dst=k_t_sb, src=k_t_f32_sb)
-        nisa.tensor_copy(dst=v_sb, src=v_f32_sb)
+        Boundary note:
+          - Cross-core Split-KV reduction (`num_kv_splits > 1`) is NOT fused inside this single-core
+            SBUF kernel; partial LSE merging across splits is handled at a downstream reduction
+            stage / host boundary (see `reference_flash_attn_gqa_split_kv`).
 
-        # Q @ K^T = q_t_sb.T @ k_t_sb -> [S_q, S_kv]
-        qk_psum = nl.ndarray((s_q, s_kv), dtype=nl.float32, buffer=nl.psum)
-        nisa.nc_matmul(dst=qk_psum, stationary=q_t_sb, moving=k_t_sb)
-        qk_sb = nl.ndarray((s_q, s_kv), dtype=nl.float32, buffer=nl.sbuf)
-        nisa.tensor_copy(dst=qk_sb, src=qk_psum)
-        nisa.tensor_scalar(dst=qk_sb, data=qk_sb, op0=nl.multiply, operand0=scale)
+        Args:
+            q_t_hbm: Query tensor `[H_q, D, S_q]` (`float32`, `D <= 128`).
+            k_t_hbm: Key tensor `[H_kv, D, S_kv]` (`float32`, `S_kv % kv_block_size == 0`).
+            v_hbm: Value tensor `[H_kv, S_kv, D]` (`float32`).
+            scale: Softmax scale factor (`1 / sqrt(D)`).
+            causal: Enable right-aligned causal masking.
+            kv_block_size: KV block tile size (`<= 128`, divides `S_kv`).
+        """
+        h_q, head_dim, s_q = q_t_hbm.shape
+        h_kv, _, s_kv = k_t_hbm.shape
+        group_size = h_q // h_kv
 
-        # Numerically stable softmax across free axis 1
-        row_max = nl.ndarray((s_q, 1), dtype=nl.float32, buffer=nl.sbuf)
-        nisa.tensor_reduce(dst=row_max, op=nl.max, data=qk_sb, axis=1, keepdims=True)
-        shifted = nl.ndarray((s_q, s_kv), dtype=nl.float32, buffer=nl.sbuf)
-        nisa.tensor_scalar(dst=shifted, data=qk_sb, op0=nl.subtract, operand0=row_max)
-        exp_scores = nl.ndarray((s_q, s_kv), dtype=nl.float32, buffer=nl.sbuf)
-        nisa.activation(dst=exp_scores, op=nl.exp, data=shifted)
+        q_tile = min(s_q, 128)
+        kv_tile = min(s_kv, min(kv_block_size, 128))
+        num_q_tiles = s_q // q_tile
+        num_kv_tiles = s_kv // kv_tile
+        mask_neg_val = -1e9
 
-        row_sum = nl.ndarray((s_q, 1), dtype=nl.float32, buffer=nl.sbuf)
-        nisa.tensor_reduce(dst=row_sum, op=nl.add, data=exp_scores, axis=1, keepdims=True)
-        inv_sum = nl.ndarray((s_q, 1), dtype=nl.float32, buffer=nl.sbuf)
-        nisa.reciprocal(dst=inv_sum, data=row_sum)
+        out_hbm = nl.ndarray((h_q, s_q, head_dim), dtype=nl.float32, buffer=nl.shared_hbm)
 
-        probs_f32 = nl.ndarray((s_q, s_kv), dtype=nl.float32, buffer=nl.sbuf)
-        nisa.tensor_scalar(dst=probs_f32, data=exp_scores, op0=nl.multiply, operand0=inv_sum)
+        q_t_f32_sb = nl.ndarray((head_dim, q_tile), dtype=nl.float32, buffer=nl.sbuf)
+        q_t_sb = nl.ndarray((head_dim, q_tile), dtype=nl.bfloat16, buffer=nl.sbuf)
+        k_t_f32_sb = nl.ndarray((head_dim, kv_tile), dtype=nl.float32, buffer=nl.sbuf)
+        k_t_sb = nl.ndarray((head_dim, kv_tile), dtype=nl.bfloat16, buffer=nl.sbuf)
+        v_f32_sb = nl.ndarray((kv_tile, head_dim), dtype=nl.float32, buffer=nl.sbuf)
+        v_sb = nl.ndarray((kv_tile, head_dim), dtype=nl.bfloat16, buffer=nl.sbuf)
 
-        # Transpose probs [S_q, S_kv] -> probs_t [S_kv, S_q] for nc_matmul(probs_t, V)
-        probs_bf16 = nl.ndarray((s_q, s_kv), dtype=nl.bfloat16, buffer=nl.sbuf)
-        nisa.tensor_copy(dst=probs_bf16, src=probs_f32)
-        probs_t_psum = nl.ndarray((s_kv, s_q), dtype=nl.bfloat16, buffer=nl.psum)
-        nisa.nc_transpose(dst=probs_t_psum, data=probs_bf16)
-        probs_t_sb = nl.ndarray((s_kv, s_q), dtype=nl.bfloat16, buffer=nl.sbuf)
-        nisa.tensor_copy(dst=probs_t_sb, src=probs_t_psum)
+        qk_psum = nl.ndarray((q_tile, kv_tile), dtype=nl.float32, buffer=nl.psum)
+        qk_sb = nl.ndarray((q_tile, kv_tile), dtype=nl.float32, buffer=nl.sbuf)
+        qk_masked_sb = nl.ndarray((q_tile, kv_tile), dtype=nl.float32, buffer=nl.sbuf)
+        block_max = nl.ndarray((q_tile, 1), dtype=nl.float32, buffer=nl.sbuf)
+        m_new = nl.ndarray((q_tile, 1), dtype=nl.float32, buffer=nl.sbuf)
+        m_diff = nl.ndarray((q_tile, 1), dtype=nl.float32, buffer=nl.sbuf)
+        alpha = nl.ndarray((q_tile, 1), dtype=nl.float32, buffer=nl.sbuf)
+        shifted = nl.ndarray((q_tile, kv_tile), dtype=nl.float32, buffer=nl.sbuf)
+        p_scores = nl.ndarray((q_tile, kv_tile), dtype=nl.float32, buffer=nl.sbuf)
+        block_sum = nl.ndarray((q_tile, 1), dtype=nl.float32, buffer=nl.sbuf)
+        l_scaled = nl.ndarray((q_tile, 1), dtype=nl.float32, buffer=nl.sbuf)
+        p_bf16 = nl.ndarray((q_tile, kv_tile), dtype=nl.bfloat16, buffer=nl.sbuf)
+        p_t_psum = nl.ndarray((kv_tile, q_tile), dtype=nl.bfloat16, buffer=nl.psum)
+        p_t_sb = nl.ndarray((kv_tile, q_tile), dtype=nl.bfloat16, buffer=nl.sbuf)
+        pv_psum = nl.ndarray((q_tile, head_dim), dtype=nl.float32, buffer=nl.psum)
+        pv_sb = nl.ndarray((q_tile, head_dim), dtype=nl.float32, buffer=nl.sbuf)
+        o_scaled = nl.ndarray((q_tile, head_dim), dtype=nl.float32, buffer=nl.sbuf)
 
-        # P @ V = probs_t_sb.T @ v_sb -> [S_q, D]
-        out_psum = nl.ndarray((s_q, head_dim), dtype=nl.float32, buffer=nl.psum)
-        nisa.nc_matmul(dst=out_psum, stationary=probs_t_sb, moving=v_sb)
-        out_sb = nl.ndarray((s_q, head_dim), dtype=nl.float32, buffer=nl.sbuf)
-        nisa.tensor_copy(dst=out_sb, src=out_psum)
+        m_running = nl.ndarray((q_tile, 1), dtype=nl.float32, buffer=nl.sbuf)
+        l_running = nl.ndarray((q_tile, 1), dtype=nl.float32, buffer=nl.sbuf)
+        o_running = nl.ndarray((q_tile, head_dim), dtype=nl.float32, buffer=nl.sbuf)
+        inv_l = nl.ndarray((q_tile, 1), dtype=nl.float32, buffer=nl.sbuf)
+        out_sb = nl.ndarray((q_tile, head_dim), dtype=nl.float32, buffer=nl.sbuf)
 
-        out_hbm = nl.ndarray((s_q, head_dim), dtype=nl.float32, buffer=nl.shared_hbm)
-        nisa.dma_copy(dst=out_hbm, src=out_sb)
+        for kv_h in range(h_kv):
+            for g in range(group_size):
+                q_h = kv_h * group_size + g
+                for q_blk in range(num_q_tiles):
+                    q_off = q_blk * q_tile
+                    nisa.dma_copy(
+                        dst=q_t_f32_sb,
+                        src=q_t_hbm[q_h, 0:head_dim, q_off : q_off + q_tile],
+                    )
+                    nisa.tensor_copy(dst=q_t_sb, src=q_t_f32_sb)
+
+                    nisa.memset(dst=m_running, value=mask_neg_val)
+                    nisa.memset(dst=l_running, value=0.0)
+                    nisa.memset(dst=o_running, value=0.0)
+
+                    q_pos_start = (s_kv - s_q) + q_off
+                    q_pos_max = q_pos_start + q_tile - 1
+
+                    for kv_blk in range(num_kv_tiles):
+                        kv_off = kv_blk * kv_tile
+                        if causal and kv_off > q_pos_max:
+                            continue
+
+                        nisa.dma_copy(
+                            dst=k_t_f32_sb,
+                            src=k_t_hbm[kv_h, 0:head_dim, kv_off : kv_off + kv_tile],
+                        )
+                        nisa.dma_copy(
+                            dst=v_f32_sb,
+                            src=v_hbm[kv_h, kv_off : kv_off + kv_tile, 0:head_dim],
+                        )
+                        nisa.tensor_copy(dst=k_t_sb, src=k_t_f32_sb)
+                        nisa.tensor_copy(dst=v_sb, src=v_f32_sb)
+
+                        # Q @ K^T = q_t_sb.T @ k_t_sb -> [q_tile, kv_tile]
+                        nisa.nc_matmul(
+                            dst=qk_psum,
+                            stationary=q_t_sb,
+                            moving=k_t_sb,
+                            accumulate=False,
+                        )
+                        nisa.tensor_copy(dst=qk_sb, src=qk_psum)
+                        nisa.tensor_scalar(
+                            dst=qk_sb,
+                            data=qk_sb,
+                            op0=nl.multiply,
+                            operand0=scale,
+                        )
+
+                        # Right-aligned causal mask on boundary/diagonal tiles via affine_select
+                        if causal and (kv_off + kv_tile - 1 > q_pos_start):
+                            nisa.affine_select(
+                                dst=qk_masked_sb,
+                                pattern=[[-1, kv_tile]],
+                                channel_multiplier=1,
+                                on_true_tile=qk_sb,
+                                on_false_value=mask_neg_val,
+                                cmp_op=nl.greater_equal,
+                                offset=q_pos_start - kv_off,
+                            )
+                            score_tile = qk_masked_sb
+                        else:
+                            score_tile = qk_sb
+
+                        # Online FlashAttention softmax update
+                        nisa.tensor_reduce(
+                            dst=block_max,
+                            op=nl.max,
+                            data=score_tile,
+                            axis=1,
+                            keepdims=True,
+                        )
+                        nisa.tensor_tensor(
+                            dst=m_new,
+                            data1=m_running,
+                            data2=block_max,
+                            op=nl.maximum,
+                        )
+                        nisa.tensor_tensor(
+                            dst=m_diff,
+                            data1=m_running,
+                            data2=m_new,
+                            op=nl.subtract,
+                        )
+                        nisa.activation(dst=alpha, op=nl.exp, data=m_diff)
+
+                        # Subtract m_new directly so masked rows evaluate exp(-1e9) == 0.0 cleanly
+                        nisa.tensor_scalar(
+                            dst=shifted,
+                            data=score_tile,
+                            op0=nl.subtract,
+                            operand0=m_new,
+                        )
+                        nisa.activation(dst=p_scores, op=nl.exp, data=shifted)
+
+                        nisa.tensor_reduce(
+                            dst=block_sum,
+                            op=nl.add,
+                            data=p_scores,
+                            axis=1,
+                            keepdims=True,
+                        )
+                        nisa.tensor_tensor(
+                            dst=l_scaled,
+                            data1=l_running,
+                            data2=alpha,
+                            op=nl.multiply,
+                        )
+                        nisa.tensor_tensor(
+                            dst=l_running,
+                            data1=l_scaled,
+                            data2=block_sum,
+                            op=nl.add,
+                        )
+
+                        # P @ V = p_t_sb.T @ v_sb -> [q_tile, D]
+                        nisa.tensor_copy(dst=p_bf16, src=p_scores)
+                        nisa.nc_transpose(dst=p_t_psum, data=p_bf16)
+                        nisa.tensor_copy(dst=p_t_sb, src=p_t_psum)
+                        nisa.nc_matmul(
+                            dst=pv_psum,
+                            stationary=p_t_sb,
+                            moving=v_sb,
+                            accumulate=False,
+                        )
+                        nisa.tensor_copy(dst=pv_sb, src=pv_psum)
+
+                        nisa.tensor_scalar(
+                            dst=o_scaled,
+                            data=o_running,
+                            op0=nl.multiply,
+                            operand0=alpha,
+                        )
+                        nisa.tensor_tensor(
+                            dst=o_running,
+                            data1=o_scaled,
+                            data2=pv_sb,
+                            op=nl.add,
+                        )
+                        nisa.tensor_copy(dst=m_running, src=m_new)
+
+                    nisa.reciprocal(dst=inv_l, data=l_running)
+                    nisa.tensor_scalar(
+                        dst=out_sb,
+                        data=o_running,
+                        op0=nl.multiply,
+                        operand0=inv_l,
+                    )
+                    nisa.dma_copy(
+                        dst=out_hbm[q_h, q_off : q_off + q_tile, 0:head_dim],
+                        src=out_sb,
+                    )
+
         return out_hbm
 
-    return nki.jit(_flash_attn_gqa_split_kv_kernel)
+    return nki.jit(compile_config=compile_cfg)(_flash_attn_gqa_split_kv_kernel)
 
 
-flash_attn_gqa_split_kv_nki: Any = _define_flash_attn_nki_kernel()
+def get_flash_attn_gqa_nki_kernel(
+    allocator_mode: AllocatorMode = AllocatorMode.COLORING,
+) -> Any:
+    """Return cached `@nki.jit(compile_config=...)` tiled GQA FlashAttention kernel."""
+    if not is_nki_sdk_available():
+        return None
+    if allocator_mode not in _FLASH_ATTN_KERNEL_CACHE:
+        _FLASH_ATTN_KERNEL_CACHE[allocator_mode] = _define_flash_attn_nki_kernel(allocator_mode)
+    return _FLASH_ATTN_KERNEL_CACHE[allocator_mode]
+
+
+flash_attn_gqa_split_kv_nki: Any = get_flash_attn_gqa_nki_kernel(AllocatorMode.COLORING)
+
+
+def simulate_flash_attn_gqa(
+    q: NDArray[np.float32],
+    k: NDArray[np.float32],
+    v: NDArray[np.float32],
+    *,
+    causal: bool = True,
+    kv_block_size: int = 64,
+    scale: float | None = None,
+    allocator_mode: AllocatorMode = AllocatorMode.COLORING,
+) -> NDArray[np.float32]:
+    """Run real `nki.simulate` for tiled multi-head GQA FlashAttention with optional causal mask.
+
+    Accepts either 3D `[H, S, D]` or 4D `[B, H, S, D]` inputs and returns matching shape.
+    """
+    kernel = get_flash_attn_gqa_nki_kernel(allocator_mode)
+    if not is_nki_sdk_available() or kernel is None:
+        raise RuntimeError(
+            "AWS Neuron NKI SDK (`nki.simulate`) is not installed in this environment."
+        )
+    nki = importlib.import_module("nki")
+
+    q_arr = np.asarray(q, dtype=np.float32)
+    k_arr = np.asarray(k, dtype=np.float32)
+    v_arr = np.asarray(v, dtype=np.float32)
+    if q_arr.ndim not in (3, 4) or k_arr.ndim != q_arr.ndim or v_arr.ndim != q_arr.ndim:
+        raise ValueError(f"Expected 3D [H, S, D] or 4D [B, H, S, D], got q={q_arr.shape}")
+
+    squeezed = q_arr.ndim == 3
+    if squeezed:
+        q_arr = q_arr[None, ...]
+        k_arr = k_arr[None, ...]
+        v_arr = v_arr[None, ...]
+
+    bsz, h_q, s_q, head_dim = q_arr.shape
+    _, h_kv, s_kv, _ = k_arr.shape
+    if h_q % h_kv != 0:
+        raise ValueError(f"GQA requires H_q ({h_q}) divisible by H_kv ({h_kv}).")
+    if s_kv % min(s_kv, kv_block_size) != 0:
+        raise ValueError(f"S_kv ({s_kv}) must be divisible by kv_block_size ({kv_block_size}).")
+
+    sm_scale = (1.0 / math.sqrt(head_dim)) if scale is None else float(scale)
+    sim_fn = nki.simulate(kernel)
+    batch_outs: list[NDArray[np.float32]] = []
+    for b in range(bsz):
+        q_t = np.ascontiguousarray(np.transpose(q_arr[b], (0, 2, 1)))  # [H_q, D, S_q]
+        k_t = np.ascontiguousarray(np.transpose(k_arr[b], (0, 2, 1)))  # [H_kv, D, S_kv]
+        v_b = np.ascontiguousarray(v_arr[b])  # [H_kv, S_kv, D]
+        out_b = sim_fn(
+            q_t,
+            k_t,
+            v_b,
+            sm_scale,
+            causal=causal,
+            kv_block_size=kv_block_size,
+        )
+        batch_outs.append(np.asarray(out_b, dtype=np.float32))
+
+    stacked = np.stack(batch_outs, axis=0)
+    return stacked[0] if squeezed else stacked
 
 
 def simulate_flash_attn_single_head(
@@ -408,19 +662,19 @@ def simulate_flash_attn_single_head(
     k: NDArray[np.float32],
     v: NDArray[np.float32],
     *,
+    causal: bool = False,
+    kv_block_size: int = 64,
     scale: float | None = None,
+    allocator_mode: AllocatorMode = AllocatorMode.COLORING,
 ) -> NDArray[np.float32]:
-    """Run real `nki.simulate` for single-head FlashAttention tile. Requires official NKI SDK."""
-    if not is_nki_sdk_available() or flash_attn_gqa_split_kv_nki is None:
-        raise RuntimeError(
-            "AWS Neuron NKI SDK (`nki.simulate`) is not installed in this environment."
-        )
-    nki = importlib.import_module("nki")
-
-    sm_scale = (1.0 / math.sqrt(q.shape[-1])) if scale is None else scale
-    q_t = np.ascontiguousarray(q.T.astype(np.float32))
-    k_t = np.ascontiguousarray(k.T.astype(np.float32))
-    v_f32 = np.ascontiguousarray(v.astype(np.float32))
-    sim_fn = nki.simulate(flash_attn_gqa_split_kv_nki)
-    out = sim_fn(q_t, k_t, v_f32, sm_scale)
-    return np.asarray(out, dtype=np.float32)
+    """Run real `nki.simulate` for a single-head `[S, D]` FlashAttention slice."""
+    out = simulate_flash_attn_gqa(
+        q[None, :, :],
+        k[None, :, :],
+        v[None, :, :],
+        causal=causal,
+        kv_block_size=kv_block_size,
+        scale=scale,
+        allocator_mode=allocator_mode,
+    )
+    return np.asarray(out[0], dtype=np.float32)

@@ -5,9 +5,11 @@
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](pyproject.toml)
 [![Stage: v0.1.0-gate1](https://img.shields.io/badge/Stage-v0.1.0--gate1-B45309.svg)](https://github.com/vantbhp/nki-magic-box/releases/tag/v0.1.0-gate1)
 
-Clean-room Apache-2.0 (`0` `vllm-neuron` dependency) pre-silicon topology planner, multi-stage runtime/control-plane scaffold, and CPU-simulated NKI kernel suite targeting AWS Trainium2 (`trn2.48xlarge`).
+Clean-room Apache-2.0 (`0` `vllm-neuron` dependency) **inference and serving** toolkit targeting AWS Trainium2 (`trn2.48xlarge`): pre-silicon 4×4 2D Torus topology planner, `@nki.jit` NKI `0.8.1` forward kernels, `.safetensors` archetype weight mapper, and control-plane/runtime scaffolds.
 
-Today, this repository runs end-to-end on CPU (`$0` AWS cost) for placement verification, NKI `0.8.1` CPU simulation, bounded `neuronx-cc 2.29` micro-kernel compilation (`--target trn2 --lnc 2`), and interactive API/UI dry-runs (`--simulate`). Physical `trn2.48xlarge` silicon execution and serving benchmarks (`tok/s`, `TTFT`, `TPOT`, `$/1M tokens`) have not been run yet and are gated on AWS Service Quota `L-6B0D517C` (`us-east-2`).
+Today, this repository runs on CPU (`$0` AWS cost) across a 2-stage Linux `x86_64` Gate 1 CI (`nki-sim` via `NKI_SIMULATOR=1` + `nki-compile` compiling the real `@nki.jit` kernels directly to `trn2` `LNC=2` `.neff` binaries). Physical `trn2.48xlarge` silicon execution and serving benchmarks (`tok/s`, `TTFT`, `TPOT`, `$/1M tokens`) have not been run yet and are gated on AWS Service Quota `L-6B0D517C` (`us-east-2`).
+
+Scope note: this repository is currently **inference/serving only** (no NKI backward kernels and no training loop). Single-node Spot QLoRA for `Amazon-FMR/Ergo` MXFP4 (`626 GB` base + BF16 LoRA adapters + S3 checkpointing) is tracked as a separate milestone in [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ---
 
@@ -21,14 +23,30 @@ Gate 2 hardware bring-up prioritizes two Golden Paths:
 | :--- | :--- | :--- |
 | 4×4 2D Torus planner, HBM/KV analytical model & 5 formal invariants | **CPU Tested** *(modeled topology)* | `src/nki_box/planner/`, `tests/unit/test_torus_invariants.py` |
 | OCP MXFP4 codec (E2M1/E8M0, N-Pair) & NumPy reference oracles | **CPU Tested** | `src/nki_box/kernels/mxfp4/format_ocp.py`, `tests/unit/test_ocp_mxfp4_bitexact.py` |
-| 5 NKI `0.8.1` primitive kernels (`nki.simulate`, `nki.multi_rank_simulate`) | **CPU Tested** *(CI Linux `x86_64`)* | `src/nki_box/kernels/`, `tests/sim/test_sim_*.py` |
-| Bounded `trn2` `LNC=2` micro-graph compile (`neuronx-cc 2.29`, `linear` + `coloring`) | **CPU Tested** *(6/6 `.neff`, `0 B` spill)* | `scripts/ci/compile_trn2_microkernels.py`, `scripts/ci/verify_neff_artifacts.py` |
+| 5 `@nki.jit` forward kernels (`trn2_fused_moe_gemm` BF16/FP8 `double_row` + LUT256/ALU, tiled GQA causal `flash_attn`, single-step DeltaNet `linear_ssm_decode`, `fused_rmsnorm_quant`, `nki_comm_p2p`) | **CPU Simulated (`nki-sim`)** *(CI Linux `x86_64`, `NKI_SIMULATOR=1`)* | `src/nki_box/kernels/`, `tests/sim/test_sim_*.py` |
+| 1-layer `Amazon-FMR/Ergo` MXFP4 `.safetensors` vertical slice (`rmsnorm -> gqa_attn -> mxfp4_moe`) | **CPU Simulated (`nki-sim`)** *(scaled dims, exact Ergo schema)* | `src/nki_box/archetypes/yaml_mapper.py`, `tests/sim/test_ergo_layer_vertical_slice.py` |
+| Direct `@nki.jit` MLIR verification & `trn2` `LNC=2` `.neff` compilation (`Allocation.LINEAR` / `COLORING`) | **CI Compiled (`nki-compile`)** *(Linux `x86_64` `neuronx-cc 2.29`)* | `scripts/ci/compile_trn2_microkernels.py`, `scripts/ci/verify_neff_artifacts.py` |
 | 5-stage POSIX SHM multiprocessing ring (`PosixShmSpscRing`) | **CPU Tested** *(synthetic affine stage step)* | `src/nki_box/kernels/comm/shm_ring.py`, `src/nki_box/runtime/stage_worker.py`, `tests/unit/test_cache_and_runtime.py` |
 | RFC 8785 JCS cache keys & local atomic SHA-256 hydrator | **CPU Tested** *(local FS; S3 live pending)* | `src/nki_box/cache/`, `tests/unit/test_cache_and_runtime.py` |
 | OpenAI + Anthropic Gateway (`--simulate`), Fail-Closed PII Firewall, Spot FSM & Dashboard | **CPU Tested** *(simulated backend)* | `src/nki_box/gateway/`, `control_plane/src/core/`, `tests/gateway/`, `tests/chaos/`, `scripts/ci/dashboard_smoke.mjs` |
-| Model archetype detector, YAML weight mappers (`15` configs) & fallback router | **Scaffold** *(unverified against real `.safetensors`)* | `src/nki_box/archetypes/`, `configs/archetypes/`, `tests/unit/test_archetype_mapper.py` |
-| NxDI `NeuronConfig` builder, slice env launcher, Host DDR5 KV/tiering & AWS IaC | **Scaffold** *(no live NxDI / Terraform apply)* | `src/nki_box/runtime/nxdi_worker.py`, `host_kv_offload.py`, `expert_tiering.py`, `infra/aws/us-east-2/main.tf` |
+| Runtime config builders & Host RAM simulations (`nxdi_worker.py`, `expert_tiering.py`, `host_kv_offload.py`) | **Scaffold / CPU RAM Simulation** *(not wired to live `torch_neuronx`, NxDI, or PCIe DMA)* | `src/nki_box/runtime/`, `tests/unit/test_cache_and_runtime.py` |
+| Extended YAML weight mappers (`14` non-Ergo configs) & AWS IaC (`main.tf`) | **Scaffold** *(synthetic config tests; no live weights / Terraform apply)* | `configs/archetypes/`, `infra/aws/us-east-2/main.tf` |
 | Full-model `.neff` compile, `NeuronLink-v3` collectives, `.ntff` profiling & serving benchmarks | **Pending Silicon (Gate 2)** | `tests/silicon_parity/test_gate2_silicon_parity.py`, `docs/GATE2_SILICON_CHECKLIST.md` |
+
+### Kernel Scope Boundaries
+
+- **`_trn2_mxfp4_fused_gemm_kernel`** (`src/nki_box/kernels/mxfp4/trn2_fused_moe_gemm.py`): Supports `bf16` and `fp8` (`nisa.matmul_perf_mode.double_row` over 3D `[k_half, 2, F]`) compute modes, both `DequantMode.LUT256_GATHER` (`nisa.nc_n_gather`) and `DequantMode.SCALAR_ALU_U32` (Vector Engine `uint32` bit-shift ALU), and real `nki.compiler.CompileConfig` allocator selection.
+- **`_flash_attn_gqa_split_kv_kernel`** (`src/nki_box/kernels/attn/flash_attn_gqa_split_kv.py`): Implements single-core tiled FlashAttention across K/V blocks (`kv_block_size <= 128`) with online softmax, GQA head-group mapping (`H_q % H_kv == 0`), and `nisa.affine_select` causal masking. Multi-split cross-core Split-KV LSE reduction (`num_kv_splits > 1`) is NOT fused into this single-core SBUF kernel and remains at a downstream reduction-stage / host boundary (implemented in `reference_flash_attn_gqa_split_kv`).
+- **`_linear_ssm_decode_kernel`** (`src/nki_box/kernels/ssm/linear_ssm_decode.py`): Implements forward-only single-step Gated DeltaNet recurrent decode using `nisa.nc_transpose`. It is not a full Mamba-2 SSM NKI kernel and has no backward pass.
+
+---
+
+## Two-Stage Gate 1 CI (`ubuntu-latest`, `$0` AWS)
+
+Gate 1 runs two separate Neuron SDK jobs in `.github/workflows/gate1-ci.yml`:
+
+1. **Job 3a (`nki-sim`):** Runs `NKI_SIMULATOR=1 uv run pytest tests/sim -v` to verify numerical parity of every `@nki.jit` kernel and the 1-layer Ergo MXFP4 `.safetensors` vertical slice against NumPy/FP64 references. Tests assert real `nki.Kernel` execution and fail immediately if `NKI_SIMULATOR=1` is set without the NKI SDK (no silent fallback to NumPy).
+2. **Job 3b (`nki-compile`):** Runs `scripts/ci/compile_trn2_microkernels.py` + `scripts/ci/verify_neff_artifacts.py` directly on the real `@nki.jit` kernels in `src/nki_box/kernels/` (`--target trn2 --lnc 2`, `CompileConfig(allocation=Allocation.LINEAR / COLORING)`). **Both jobs are mandatory:** `nki.simulate` only checks CPU math semantics; it does not enforce SBUF/PSUM capacity limits and skips the MLIR verifier. Only `nki-compile` exercises NKI MLIR tracing, MLIR verification, BIR allocation, and `neuronx-cc` `.neff` emission with SBUF spill accounting.
 
 ---
 
@@ -99,11 +117,15 @@ uv run nki-box plan configs/stacks/multi_16x1_qwen4.yaml --strict
 # 3. Start interactive Gate-1 CPU dry-run (OpenAI/Anthropic SSE + Dashboard at http://127.0.0.1:8000/)
 uv run nki-box up configs/stacks/canonical_10_4_2.yaml --simulate
 
-# 4. Run test suites and static hygiene checks
+# 4. Run unit/oracle tests and static hygiene checks (any OS)
 uv run pytest tests/unit tests/gateway tests/sim
 uv run python scripts/ci/check_spdx.py
 uv run python scripts/ci/check_clean_room.py
 uv run python scripts/ci/anti_mockup_check.py
+
+# 5. On Linux x86_64 with AWS Neuron SDK installed (requirements-neuron-linux-x86_64.txt):
+NKI_SIMULATOR=1 uv run pytest tests/unit tests/sim -v
+uv run python scripts/ci/compile_trn2_microkernels.py && uv run python scripts/ci/verify_neff_artifacts.py
 ```
 
 Observed output from `uv run nki-box plan configs/stacks/canonical_10_4_2.yaml --strict`:
@@ -128,18 +150,16 @@ Placement Invariants
   HBM_fit            PASS
 ```
 
-In `--simulate` mode, `/health`, SSE response payloads, `X-NKI-Simulation-Label` headers, and the Dashboard ribbon are stamped `[SIMULATION / GATE-1 CPU DRY-RUN]`, and all hardware telemetry fields remain `null`.
-
 ---
 
 ## Known Limitations & Gate 2 Silicon Plan
 
 The following items cannot be validated without physical `trn2.48xlarge` hardware and are tracked in [docs/GATE2_SILICON_CHECKLIST.md](docs/GATE2_SILICON_CHECKLIST.md) and [docs/ISSUE_1_GATE2_TRACKING.md](docs/ISSUE_1_GATE2_TRACKING.md) pending AWS Service Quota `L-6B0D517C` (`us-east-2`):
 
-- **`mxfp4_moe` SBUF tiling on `trn2` silicon:** Analytical SBUF footprint (`4.625 MiB / 28 MiB`) and `nki.simulate` functional parity pass on CPU, but DMA / GpSimd (`nisa.nc_n_gather`) / TensorE (`nc_matmul`) hardware overlap and actual `.ntff` spill behavior are unmeasured.
-- **Full-model `neuronx-cc` compile latency & static bucketing:** Gate 1 CI compiles 3 bounded micro-graphs (`6/6` `.neff`s); full 64-layer MoE compile times and optimal `(batch, seq_len)` bucket grids remain unmeasured.
-- **Physical `PP=5 × TP=8` collectives & `NEURON_RT_VISIBLE_CORES` isolation:** Modeled 1-hop Snake rank alignment (`[c15, c14]` and `[c11, c10]` on Stages 3–4) and Phase 2 `ncc.collective_permute` latency have not been exercised on NeuronLink-v3 hardware.
-- **Serving performance & Spot failover:** No measured `tok/s`, `TTFT`, `TPOT`, `$/1M tokens`, `s5cmd` S3 VPC Endpoint hydration throughput, or live EC2 IMDSv2 2-minute interruption drain metrics exist yet.
+- **Runtime integration (`src/nki_box/runtime/`):** `nxdi_worker.py`, `expert_tiering.py`, and `host_kv_offload.py` are currently configuration builders and host CPU RAM simulations; they are not wired to live `torch_neuronx`, NxDI execution, or PCIe DMA transfers yet.
+- **`mxfp4_moe` hardware overlap on `trn2` silicon:** Analytical SBUF footprint (`4.625 MiB / 28 MiB`) and Gate 1 `nki-sim`/`nki-compile` run on CPU, but DMA / GpSimd / TensorE hardware overlap and `.ntff` profile traces are unmeasured.
+- **Full-model `neuronx-cc` compile latency & static bucketing:** Gate 1 compiles individual `@nki.jit` kernels; full 64-layer MoE compile times and `(batch, seq_len)` bucket grids remain unmeasured.
+- **Physical `PP=5 × TP=8` collectives & serving metrics:** Modeled 1-hop Snake rank alignment (`[c15, c14]` and `[c11, c10]` on Stages 3–4), `ncc.collective_permute` latency, `tok/s`, `TTFT`, `TPOT`, `$/1M tokens`, and live EC2 IMDSv2 2-minute drain metrics have not been measured on silicon.
 
 ---
 
@@ -151,11 +171,11 @@ control_plane/     # Layer 3A external Spot FSM, PII filter, overflow adapters, 
 configs/           # hardware profiles, stack YAMLs, archetype YAML mappers
 dashboard/         # React 19 / Vite 8 / TypeScript 7 static SPA
 infra/aws/         # us-east-2 Terraform scaffold (Zero-SSH SSM, S3 VPC Endpoint, 4h kill-switch)
-scripts/ci/        # SPDX, clean-room, anti-mockup, trn2 micro-kernel compile & NEFF verification
-tests/             # unit, sim (NKI 0.8.1), gateway, chaos, silicon_parity (Gate 2)
+scripts/ci/        # SPDX, clean-room, anti-mockup, real @nki.jit trn2 compile & NEFF verification
+tests/             # unit, sim (NKI 0.8.1 + Ergo vertical slice), gateway, chaos, silicon_parity
 docs/              # GATE2_SILICON_CHECKLIST.md, ISSUE_1_GATE2_TRACKING.md, ROADMAP.md
 ```
 
-- **Experimental tracks & long-term roadmap** (extended 15 YAML model mappers, `looped_recursive` / `multimodal_adapter` archetypes, `trn3` profile/op scaffold, Host DDR5 conditional table offload, and `Ergo-1.0-VN` fine-tuning): see [docs/ROADMAP.md](docs/ROADMAP.md).
+- **Experimental tracks, runtime roadmap & QLoRA milestone:** see [docs/ROADMAP.md](docs/ROADMAP.md).
 - **Release history:** [CHANGELOG.md](CHANGELOG.md).
 - **License:** Apache License 2.0 — see [LICENSE](LICENSE) and [NOTICE](NOTICE).

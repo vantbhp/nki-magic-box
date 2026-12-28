@@ -10,13 +10,15 @@ from typing import Any, Literal
 import numpy as np
 from numpy.typing import NDArray
 
+from nki_box.contracts.hardware import SiliconGen
+from nki_box.contracts.kernel import AllocatorMode
 from nki_box.kernels.attn.flash_attn_gqa_split_kv import (
     FP8_E4M3FN_LUT,
     FP8_E4M3FN_MAX,
     dequantize_fp8_e4m3fn,
     quantize_fp8_e4m3fn,
 )
-from nki_box.kernels.dispatch import is_nki_sdk_available
+from nki_box.kernels.dispatch import build_compile_config, is_nki_sdk_available
 from nki_box.kernels.mxfp4.format_ocp import (
     E8M0_EXPONENT_BIAS,
     E8M0_NAN_CODE,
@@ -152,14 +154,20 @@ def dispatch_rmsnorm_quant_nkilib() -> tuple[Any | None, NkilibProbeResult]:
     return resolve_nkilib_callable("rmsnorm_quant")
 
 
-def _define_fused_rmsnorm_quant_nki_kernel() -> Any:
-    """Construct the real `@nki.jit` fused RMSNorm + FP8 quantization kernel in SBUF."""
+_RMSNORM_QUANT_KERNEL_CACHE: dict[AllocatorMode, Any] = {}
+
+
+def _define_fused_rmsnorm_quant_nki_kernel(
+    allocator_mode: AllocatorMode = AllocatorMode.COLORING,
+) -> Any:
+    """Construct `@nki.jit(compile_config=...)` fused RMSNorm + FP8 quantization kernel in SBUF."""
     if not is_nki_sdk_available():
         return None
 
     nki = importlib.import_module("nki")
     nisa = importlib.import_module("nki.isa")
     nl = importlib.import_module("nki.language")
+    compile_cfg = build_compile_config(allocator_mode, target=SiliconGen.TRN2)
 
     def _fused_rmsnorm_quant_kernel(
         x_hbm: Any,
@@ -238,10 +246,23 @@ def _define_fused_rmsnorm_quant_nki_kernel() -> Any:
 
         return q_out_hbm, scale_out_hbm
 
-    return nki.jit(_fused_rmsnorm_quant_kernel)
+    return nki.jit(compile_config=compile_cfg)(_fused_rmsnorm_quant_kernel)
 
 
-fused_rmsnorm_quant_nki: Any = _define_fused_rmsnorm_quant_nki_kernel()
+def get_fused_rmsnorm_quant_nki_kernel(
+    allocator_mode: AllocatorMode = AllocatorMode.COLORING,
+) -> Any:
+    """Return cached `@nki.jit(compile_config=...)` fused RMSNorm + FP8 quant kernel."""
+    if not is_nki_sdk_available():
+        return None
+    if allocator_mode not in _RMSNORM_QUANT_KERNEL_CACHE:
+        _RMSNORM_QUANT_KERNEL_CACHE[allocator_mode] = _define_fused_rmsnorm_quant_nki_kernel(
+            allocator_mode
+        )
+    return _RMSNORM_QUANT_KERNEL_CACHE[allocator_mode]
+
+
+fused_rmsnorm_quant_nki: Any = get_fused_rmsnorm_quant_nki_kernel(AllocatorMode.COLORING)
 
 
 def simulate_fused_rmsnorm_quant(
@@ -249,9 +270,11 @@ def simulate_fused_rmsnorm_quant(
     weight: NDArray[np.float32],
     *,
     eps: float = 1e-6,
+    allocator_mode: AllocatorMode = AllocatorMode.COLORING,
 ) -> tuple[NDArray[Any], NDArray[np.float32]]:
     """Run real `nki.simulate` for `fused_rmsnorm_quant_nki`. Requires official NKI SDK."""
-    if not is_nki_sdk_available() or fused_rmsnorm_quant_nki is None:
+    kernel = get_fused_rmsnorm_quant_nki_kernel(allocator_mode)
+    if not is_nki_sdk_available() or kernel is None:
         raise RuntimeError(
             "AWS Neuron NKI SDK (`nki.simulate`) is not installed in this environment."
         )
@@ -259,6 +282,6 @@ def simulate_fused_rmsnorm_quant(
 
     p_max = min(x.shape[0], 128)
     w_rep = np.broadcast_to(weight.astype(np.float32)[None, :], (p_max, weight.size)).copy()
-    sim_fn = nki.simulate(fused_rmsnorm_quant_nki)
+    sim_fn = nki.simulate(kernel)
     q_out, scales = sim_fn(np.ascontiguousarray(x.astype(np.float32)), w_rep, float(eps))
     return np.asarray(q_out, dtype=np.float32), np.asarray(scales, dtype=np.float32).squeeze(-1)

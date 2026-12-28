@@ -6,8 +6,10 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from nki_box.kernels.dispatch import is_nki_sdk_available
+from nki_box.contracts.kernel import AllocatorMode
+from nki_box.kernels.dispatch import is_nki_kernel_instance
 from nki_box.kernels.ssm import (
+    get_linear_ssm_decode_nki_kernel,
     reference_gated_deltanet_chunkwise,
     reference_gated_deltanet_recurrent,
     reference_mamba2_ssd_step,
@@ -93,9 +95,11 @@ def test_mamba2_ssd_recurrent_step_oracle() -> None:
 
 
 @pytest.mark.nki_sdk
-@pytest.mark.skipif(not is_nki_sdk_available(), reason="Requires AWS Neuron NKI SDK (Linux x86_64)")
-def test_nki_simulate_linear_ssm_decode_step() -> None:
-    """Real `nki.simulate` test for SBUF-pinned DeltaNet decode with `nisa.dma_transpose`."""
+def test_nki_simulate_linear_ssm_decode_step(require_nki_sim: None) -> None:
+    """Real `nki.simulate` test for single-step Gated DeltaNet decode (`nisa.nc_transpose`)."""
+    del require_nki_sim
+    assert is_nki_kernel_instance(get_linear_ssm_decode_nki_kernel(AllocatorMode.COLORING))
+
     rng = np.random.default_rng(777)
     state = rng.normal(0.0, 0.1, size=(128, 128)).astype(np.float32)
     q = rng.normal(0.0, 0.2, size=(128,)).astype(np.float32)

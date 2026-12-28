@@ -6,11 +6,12 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from nki_box.contracts.kernel import ExecBackend, FallbackReason
-from nki_box.kernels.dispatch import is_nki_sdk_available, is_nkilib_available
+from nki_box.contracts.kernel import AllocatorMode, ExecBackend, FallbackReason
+from nki_box.kernels.dispatch import is_nki_kernel_instance, is_nkilib_available
 from nki_box.kernels.nkilib_adapter import probe_nkilib_inventory
 from nki_box.kernels.norm_quant import (
     dispatch_rmsnorm_quant_nkilib,
+    get_fused_rmsnorm_quant_nki_kernel,
     reference_fused_rmsnorm_quant,
     simulate_fused_rmsnorm_quant,
 )
@@ -70,13 +71,20 @@ def test_nkilib_adapter_inventory_and_fallback_reporting() -> None:
 
 
 @pytest.mark.nki_sdk
-@pytest.mark.skipif(not is_nki_sdk_available(), reason="Requires AWS Neuron NKI SDK (Linux x86_64)")
-def test_nki_simulate_fused_rmsnorm_quant() -> None:
-    """Real `nki.simulate` test for fused RMSNorm + FP8 quantization (Linux x86_64 CI)."""
+def test_nki_simulate_fused_rmsnorm_quant(require_nki_sim: None) -> None:
+    """Real `nki.simulate` test for fused RMSNorm + FP8 quantization (scales & dequantized output)."""
+    del require_nki_sim
+    assert is_nki_kernel_instance(get_fused_rmsnorm_quant_nki_kernel(AllocatorMode.COLORING))
+
     rng = np.random.default_rng(909)
     x = rng.normal(0.0, 1.5, size=(128, 256)).astype(np.float32)
     weight = rng.uniform(0.8, 1.2, size=(256,)).astype(np.float32)
 
-    _, sim_scales = simulate_fused_rmsnorm_quant(x, weight, eps=1e-6)
+    sim_q, sim_scales = simulate_fused_rmsnorm_quant(x, weight, eps=1e-6)
     ref = reference_fused_rmsnorm_quant(x, weight, eps=1e-6, mode="fp8_e4m3")
     np.testing.assert_allclose(sim_scales, ref.scales, rtol=2e-2, atol=1e-3)
+    sim_deq = sim_q * sim_scales[:, None]
+    rel_err = float(
+        np.linalg.norm(sim_deq - ref.normalized_fp32) / np.linalg.norm(ref.normalized_fp32)
+    )
+    assert rel_err < 0.05

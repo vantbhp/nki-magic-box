@@ -7,10 +7,12 @@ from nki_box.kernels.attn.flash_attn_gqa_split_kv import (
     Fp8Tensor,
     dequantize_fp8_e4m3fn,
     flash_attn_gqa_split_kv_nki,
+    get_flash_attn_gqa_nki_kernel,
     quantize_fp8_e4m3fn,
     reference_flash_attn_gqa_split_kv,
     reference_mla_absorbed_attention,
     reference_mla_unabsorbed_attention,
+    simulate_flash_attn_gqa,
     simulate_flash_attn_single_head,
 )
 
@@ -20,9 +22,11 @@ __all__ = [
     "Fp8Tensor",
     "dequantize_fp8_e4m3fn",
     "flash_attn_gqa_split_kv_nki",
+    "get_flash_attn_gqa_nki_kernel",
     "quantize_fp8_e4m3fn",
     "reference_flash_attn_gqa_split_kv",
     "reference_mla_absorbed_attention",
     "reference_mla_unabsorbed_attention",
+    "simulate_flash_attn_gqa",
     "simulate_flash_attn_single_head",
 ]
