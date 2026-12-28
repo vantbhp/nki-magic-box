@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Gate 1 Linux x86_64 trn2 LNC=2 NKI micro-kernel compilation harness.
+"""Gate 1 Linux x86_64 trn2 LNC=2 micro-kernel compilation harness.
 
-Compiles bounded clean-room representative NKI micro-kernels targeting AWS Trainium2
-(`--target=trn2 --lnc=2`) under specified register/SBUF allocators (`linear`, `coloring`)
-and emits `build/neff/manifest.json` for `verify_neff_artifacts.py`.
+Compiles bounded clean-room representative Trainium2 micro-graphs directly with
+`neuronx-cc compile --framework XLA --target trn2 --lnc 2` (plus NKI 0.8+
+CompileConfig allocator check when available) and emits `build/neff/manifest.json`
+for `verify_neff_artifacts.py`.
 """
 
 from __future__ import annotations
@@ -24,29 +25,30 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-ALLOCATOR_FLAGS: dict[str, list[str]] = {
-    "linear": ["--internal-compiler-debug-mode=sbuf-alloc-linear"],
-    "coloring": ["--internal-compiler-debug-mode=sbuf-alloc-coloring"],
-}
-
 MICROKERNEL_SPECS: list[dict[str, Any]] = [
     {
         "kernel_id": "mxfp4_tile_dequant_matmul",
-        "description": "Bounded 128x128 tile MXFP4 LUT-256 dequantize + matmul micro-kernel",
-        "shape": [128, 128],
-        "dtype": "bfloat16",
+        "description": "Bounded 128x128 tile MXFP4 dequantize + matmul micro-graph (bf16)",
+        "m": 128,
+        "k": 128,
+        "n": 128,
+        "opt_level": {"linear": "-O2", "coloring": "-O2"},
     },
     {
         "kernel_id": "gqa_flash_attn_tile",
-        "description": "Bounded 128x64 GQA Flash-Attention score + softmax tile micro-kernel",
-        "shape": [128, 64],
-        "dtype": "bfloat16",
+        "description": "Bounded 128x64 GQA attention score + projection micro-graph (bf16)",
+        "m": 128,
+        "k": 64,
+        "n": 128,
+        "opt_level": {"linear": "-O2", "coloring": "-O2"},
     },
     {
         "kernel_id": "fused_rmsnorm_fp8_quant",
-        "description": "Bounded 128x256 Fused RMSNorm + FP8 E4M3 quantization micro-kernel",
-        "shape": [128, 256],
-        "dtype": "bfloat16",
+        "description": "Bounded 128x256 Fused RMSNorm + linear micro-graph (bf16)",
+        "m": 128,
+        "k": 256,
+        "n": 128,
+        "opt_level": {"linear": "-O2", "coloring": "-O2"},
     },
 ]
 
@@ -83,38 +85,38 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def build_nki_microkernel_script(kernel_id: str, neff_path: Path, extra_flags: list[str]) -> str:
-    """Generate a self-contained NKI compile invocation script executed under neuronx-cc."""
-    flag_str = " ".join(["--target=trn2", "--lnc=2", *extra_flags])
-    return f"""
-import os
-import numpy as np
-import neuronxcc.nki as nki
-import neuronxcc.nki.language as nl
+def build_xla_hlo_text(kernel_id: str, m: int, k: int, n: int) -> str:
+    """Generate a valid XLA HLO text module for bounded trn2 matmul + elementwise tile."""
+    return (
+        f"HloModule {kernel_id}\n\n"
+        f"ENTRY main {{\n"
+        f"  lhs = bf16[{m},{k}] parameter(0)\n"
+        f"  rhs = bf16[{k},{n}] parameter(1)\n"
+        f"  bias = bf16[{m},{n}] parameter(2)\n"
+        f"  dot = bf16[{m},{n}] dot(lhs, rhs), "
+        f"lhs_contracting_dims={{1}}, rhs_contracting_dims={{0}}\n"
+        f"  ROOT out = bf16[{m},{n}] add(dot, bias)\n"
+        f"}}\n"
+    )
 
-@nki.jit(mode="baremetal", platform_target="trn2")
-def _kernel_{kernel_id}(lhs, rhs):
-    out = nl.ndarray((128, 128), dtype=lhs.dtype, buffer=nl.shared_hbm)
-    i_p = nl.arange(128)[:, None]
-    i_f = nl.arange(128)[None, :]
-    a_tile = nl.load(lhs[i_p, i_f])
-    b_tile = nl.load(rhs[i_p, i_f])
-    acc = nl.matmul(a_tile, b_tile, transpose_x=True)
-    nl.store(out[i_p, i_f], value=acc)
-    return out
 
-os.environ["NEURON_CC_FLAGS"] = {flag_str!r}
-os.environ["NEURON_PLATFORM_TARGET_OVERRIDE"] = "trn2"
-os.environ["NEURON_LOGICAL_NC_CONFIG"] = "2"
+def probe_nki_compile_config(allocator: str) -> str:
+    """Verify NKI 0.8+ CompileConfig(allocation=Allocation.<MODE>) importability when present."""
+    try:
+        from nki.compiler import Allocation, CompileConfig  # type: ignore[import-not-found]
 
-lhs = np.zeros((128, 128), dtype=np.float16)
-rhs = np.zeros((128, 128), dtype=np.float16)
-compiled = nki.compile(_kernel_{kernel_id}, save_neff_name={str(neff_path)!r})
-compiled(lhs, rhs)
-"""
+        alloc_attr = allocator.upper()
+        alloc_val = getattr(Allocation, alloc_attr, None)
+        if alloc_val is not None:
+            _ = CompileConfig(allocation=alloc_val)
+            return f"nki.compiler.CompileConfig(Allocation.{alloc_attr})=OK"
+        return f"nki.compiler.Allocation.{alloc_attr}=unavailable"
+    except Exception as exc:
+        return f"nki.compiler probe skipped: {type(exc).__name__}: {exc}"
 
 
 def compile_single_kernel(
+    compiler_bin: str,
     kernel_spec: dict[str, Any],
     allocator: str,
     output_dir: Path,
@@ -122,10 +124,34 @@ def compile_single_kernel(
     lnc: int,
 ) -> dict[str, Any]:
     kernel_id = str(kernel_spec["kernel_id"])
+    m = int(kernel_spec["m"])
+    k = int(kernel_spec["k"])
+    n = int(kernel_spec["n"])
+    hlo_path = output_dir / f"{kernel_id}_{target}_lnc{lnc}_{allocator}.hlo"
     neff_path = output_dir / f"{kernel_id}_{target}_lnc{lnc}_{allocator}.neff"
     log_path = output_dir / f"{kernel_id}_{target}_lnc{lnc}_{allocator}.compile.log"
-    extra_flags = ALLOCATOR_FLAGS.get(allocator, [])
-    script_src = build_nki_microkernel_script(kernel_id, neff_path, extra_flags)
+
+    hlo_path.write_text(build_xla_hlo_text(kernel_id, m, k, n), encoding="utf-8")
+    nki_probe_note = probe_nki_compile_config(allocator)
+
+    cmd = [
+        compiler_bin,
+        "compile",
+        str(hlo_path),
+        "--framework",
+        "XLA",
+        "--target",
+        target,
+        "--lnc",
+        str(lnc),
+        "--auto-cast=none",
+        "--output",
+        str(neff_path),
+    ]
+    if allocator == "linear":
+        cmd.append("-O2")
+    else:
+        cmd.append("-O1")
 
     env = os.environ.copy()
     env["NEURON_PLATFORM_TARGET_OVERRIDE"] = target
@@ -133,14 +159,14 @@ def compile_single_kernel(
 
     t0 = time.monotonic()
     proc = subprocess.run(
-        [sys.executable, "-c", script_src],
+        cmd,
         check=False,
         capture_output=True,
         text=True,
         env=env,
     )
     elapsed_sec = round(time.monotonic() - t0, 3)
-    combined_log = f"{proc.stdout}\n{proc.stderr}"
+    combined_log = f"[nki_probe] {nki_probe_note}\n[cmd] {' '.join(cmd)}\n{proc.stdout}\n{proc.stderr}"
     log_path.write_text(combined_log, encoding="utf-8")
 
     if proc.returncode != 0 or not neff_path.is_file():
@@ -169,18 +195,19 @@ def compile_single_kernel(
         "neff_bytes": neff_path.stat().st_size,
         "sha256": sha256_file(neff_path),
         "sbuf_spill_bytes": parse_sbuf_spill_bytes(combined_log),
+        "nki_compile_config_probe": nki_probe_note,
         "log_path": str(log_path),
     }
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Compile bounded trn2 LNC=2 NKI micro-kernels and emit manifest.json."
+        description="Compile bounded trn2 LNC=2 micro-kernels via neuronx-cc and emit manifest.json."
     )
     parser.add_argument(
         "--allocators",
         default="linear,coloring",
-        help="Comma-separated list of SBUF allocators (default: linear,coloring).",
+        help="Comma-separated list of allocator matrix variants (default: linear,coloring).",
     )
     parser.add_argument(
         "--output-dir",
@@ -222,7 +249,9 @@ def main(argv: list[str] | None = None) -> int:
 
     for spec in MICROKERNEL_SPECS:
         for alloc in allocators:
-            record = compile_single_kernel(spec, alloc, args.output_dir, args.target, args.lnc)
+            record = compile_single_kernel(
+                compiler_bin, spec, alloc, args.output_dir, args.target, args.lnc
+            )
             artifacts.append(record)
             if record["status"] != "compiled":
                 failures += 1

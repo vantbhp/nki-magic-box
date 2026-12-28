@@ -319,19 +319,19 @@ def reference_mxfp4_moe_gemm(
         x_q = _round_fp8_e4m3fn((x_f32 / np.float32(x_scale)).astype(np.float32))
         w_q = _round_fp8_e4m3fn((w_dequant / np.float32(w_scale)).astype(np.float32))
         acc = (x_q.astype(np.float64) @ w_q.astype(np.float64)) * (x_scale * w_scale)
-        return acc.astype(np.float32)
+        return np.asarray(acc, dtype=np.float32)
 
     if compute_dtype == "bf16":
         x_q = _round_bf16(x_f32)
         w_q = _round_bf16(w_dequant)
-        return (x_q.astype(np.float64) @ w_q.astype(np.float64)).astype(np.float32)
+        return np.asarray(x_q.astype(np.float64) @ w_q.astype(np.float64), dtype=np.float32)
 
-    return (x_f32.astype(np.float64) @ w_dequant.astype(np.float64)).astype(np.float32)
+    return np.asarray(x_f32.astype(np.float64) @ w_dequant.astype(np.float64), dtype=np.float32)
 
 
 def _silu(x: NDArray[np.float32]) -> NDArray[np.float32]:
     x64 = x.astype(np.float64)
-    return (x64 / (1.0 + np.exp(-x64))).astype(np.float32)
+    return np.asarray(x64 / (1.0 + np.exp(-x64)), dtype=np.float32)
 
 
 def reference_mxfp4_swiglu_expert(

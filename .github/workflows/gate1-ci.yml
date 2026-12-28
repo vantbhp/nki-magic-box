@@ -44,19 +44,19 @@ jobs:
         with:
           enable-cache: true
 
-      - name: Set up Python 3.12
-        run: uv python install 3.12
+      - name: Set up Python 3.11
+        run: uv python install 3.11
 
       - name: Verify uv.lock integrity & sync dev dependencies
         run: |
           uv lock --check
-          uv sync --locked --extra dev
+          uv sync --python 3.11 --locked --extra dev
 
       - name: Run Ruff lint
-        run: uv run ruff check src/ scripts/ tests/
+        run: uv run ruff check src/ control_plane/src/ scripts/ tests/
 
       - name: Run Mypy strict typecheck
-        run: uv run mypy src/ scripts/
+        run: uv run mypy src/ control_plane/src/ scripts/ tests/silicon_parity/
 
       - name: Verify Apache-2.0 SPDX headers
         run: uv run python scripts/ci/check_spdx.py
@@ -76,7 +76,7 @@ jobs:
       - uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
-      - run: uv python install 3.12 && uv sync --locked --extra dev
+      - run: uv python install 3.11 && uv sync --python 3.11 --locked --extra dev
       - name: Run Hypothesis planner, archetype, runtime & cache suites
         run: |
           uv run pytest \
@@ -114,8 +114,8 @@ jobs:
         with:
           enable-cache: true
 
-      - name: Set up Python 3.12 & sync base environment
-        run: uv python install 3.12 && uv sync --locked --extra dev
+      - name: Set up Python 3.11 & sync base environment
+        run: uv python install 3.11 && uv sync --python 3.11 --locked --extra dev
 
       - name: Restore .neff compiler cache (skipped on weekly cron or bypass_neff_cache)
         if: ${{ github.event_name != 'schedule' && inputs.bypass_neff_cache != true }}
@@ -128,26 +128,24 @@ jobs:
 
       - name: Install CPU-only PyTorch + AWS Neuron SDK (assert 0 nvidia/CUDA pkgs)
         run: |
-          uv pip install --no-cache -r requirements-neuron-linux-x86_64.txt
+          uv pip install --no-cache --index-url https://download.pytorch.org/whl/cpu "torch>=2.5.0"
+          uv pip install --no-cache --extra-index-url https://pip.repos.neuron.amazonaws.com --index-strategy unsafe-best-match "neuronx-cc==2.*" "nki"
           echo "=== Verifying 0 nvidia-* / CUDA packages ==="
           if uv pip list | grep -iE '^(nvidia-|torch-cuda|cupy|triton)'; then
             echo "ERROR: Unexpected GPU/CUDA package detected on CPU-only Gate 1 runner!" >&2
             exit 1
           fi
-          neuronx-cc --version
+          .venv/bin/neuronx-cc --version
+          uv run --no-sync python -c "import nki, torch; print('torch:', torch.__version__, 'nki:', getattr(nki, '__version__', 'installed'))"
           free -h
 
       - name: Run NKI CPU Simulation (nki.simulate & nki.multi_rank_simulate)
         run: |
-          if uv run pytest -m nki_sdk --collect-only -q >/dev/null 2>&1; then
-            uv run pytest -m nki_sdk -v
-          else
-            echo "No tests marked nki_sdk collected yet; proceeding to micro-kernel compilation."
-          fi
+          uv run --no-sync pytest -m nki_sdk -v
 
       - name: Compile bounded trn2 LNC=2 micro-kernels (linear + coloring allocators)
         run: |
-          uv run python scripts/ci/compile_trn2_microkernels.py \
+          PATH="${PWD}/.venv/bin:${PATH}" uv run --no-sync python scripts/ci/compile_trn2_microkernels.py \
             --allocators linear,coloring \
             --target trn2 \
             --lnc 2 \
@@ -155,7 +153,7 @@ jobs:
 
       - name: Verify .neff artifact integrity & 0 B SBUF spill budget
         run: |
-          uv run python scripts/ci/verify_neff_artifacts.py \
+          uv run --no-sync python scripts/ci/verify_neff_artifacts.py \
             --manifest build/neff/manifest.json \
             --max-sbuf-spill-bytes 0 \
             --required-allocators linear,coloring
@@ -179,7 +177,7 @@ jobs:
       - uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
-      - run: uv python install 3.12 && uv sync --locked --extra dev
+      - run: uv python install 3.11 && uv sync --python 3.11 --locked --extra dev
       - name: Run Gateway OpenAI/Anthropic, PII Firewall, Spot FSM & Gate 3 Local Chaos tests
         run: |
           TARGETS=()
