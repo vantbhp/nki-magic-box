@@ -12,11 +12,21 @@ import tarfile
 from pathlib import Path
 from typing import Any
 
-VALID_NEFF_MAGICS = (b"\x7fELF", b"NEFF", b"PK\x03\x04", b"\x1f\x8b", b"\x28\xb5\x2f\xfd")
+# Supported NEFF binary/archive signatures:
+# - NEFF v2 native container (neuronx-cc 2.x trn2/trn3): little-endian uint64 format version 2
+# - Legacy/compressed archive wrappers: NEFF, ELF, ZIP, GZIP, ZSTD, or POSIX tar
+VALID_NEFF_MAGICS = (
+    b"\x02\x00\x00\x00\x00\x00\x00\x00",
+    b"\x7fELF",
+    b"NEFF",
+    b"PK\x03\x04",
+    b"\x1f\x8b",
+    b"\x28\xb5\x2f\xfd",
+)
 
 
 def is_valid_neff_binary(neff_path: Path) -> bool:
-    header = neff_path.read_bytes()[:4]
+    header = neff_path.read_bytes()[:8]
     if any(header.startswith(magic) for magic in VALID_NEFF_MAGICS):
         return True
     try:
