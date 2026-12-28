@@ -284,10 +284,14 @@ export function buildSimTopologyPreset(
     };
   }
 
-  // Canonical 10+4+2 layout on 4x4 2D Torus:
-  // Pool B: Row 0 (c0..c3, 4 chips, TP=16)
-  // Pool C: Row 1 East (c6, c7, 2 chips, TP=8)
-  // Pool A: Rows 1-3 Snake (10 chips, TP=8 x PP=5: PP0=c4,c5 -> PP1=c8,c9 -> PP2=c10,c11 -> PP3=c14,c15 -> PP4=c12,c13, wrap c12->c15)
+  // Canonical 10+4+2 layout on 4x4 2D Torus (exact match with planner/solver.py):
+  // Pool B: Row 0 (c0..c3, 4 chips, TP=16, cores "0-15")
+  // Pool C: Row 1 East (c6, c7, 2 chips, TP=8, cores "24-31")
+  // Pool A: Rows 1-3 1-hop Snake (10 chips, TP=8 x PP=5):
+  //   PP0=[c4,c5] "16-23" -> PP1=[c8,c9] "32-39" (south d=1)
+  //   PP1=[c8,c9] "32-39" -> PP2=[c12,c13] "48-55" (south d=1)
+  //   PP2=[c12,c13] "48-55" -> PP3=[c15,c14] "56-63" (c12->c15 wrap_west d=1, c13->c14 east d=1)
+  //   PP3=[c15,c14] "56-63" -> PP4=[c11,c10] "40-47" (north d=1)
   const poolAStages: StagePlacement[] = [
     {
       stage_id: 0,
@@ -305,12 +309,15 @@ export function buildSimTopologyPreset(
         { row: 1, col: 1 },
       ]),
       layer_start: 0,
-      layer_end: 19,
+      layer_end: 13,
       has_embed: true,
       has_lm_head: false,
       weights_gib_per_lnc: 14.5,
       kv_headroom_gib_per_lnc: 7.5,
-      outbound_p2p: [makeLink({ row: 1, col: 0 }, { row: 2, col: 0 }, "south")],
+      outbound_p2p: [
+        makeLink({ row: 1, col: 0 }, { row: 2, col: 0 }, "south"),
+        makeLink({ row: 1, col: 1 }, { row: 2, col: 1 }, "south"),
+      ],
     },
     {
       stage_id: 1,
@@ -327,62 +334,19 @@ export function buildSimTopologyPreset(
         { row: 2, col: 0 },
         { row: 2, col: 1 },
       ]),
-      layer_start: 20,
-      layer_end: 38,
+      layer_start: 13,
+      layer_end: 26,
       has_embed: false,
       has_lm_head: false,
       weights_gib_per_lnc: 14.5,
       kv_headroom_gib_per_lnc: 7.5,
-      outbound_p2p: [makeLink({ row: 2, col: 1 }, { row: 2, col: 2 }, "east")],
+      outbound_p2p: [
+        makeLink({ row: 2, col: 0 }, { row: 3, col: 0 }, "south"),
+        makeLink({ row: 2, col: 1 }, { row: 3, col: 1 }, "south"),
+      ],
     },
     {
       stage_id: 2,
-      chips: [
-        { row: 2, col: 2 },
-        { row: 2, col: 3 },
-      ],
-      lnc_ids: lncIdsFor([
-        { row: 2, col: 2 },
-        { row: 2, col: 3 },
-      ]),
-      visible_cores_env: "40-47",
-      tp_replica_group: lncIdsFor([
-        { row: 2, col: 2 },
-        { row: 2, col: 3 },
-      ]),
-      layer_start: 39,
-      layer_end: 57,
-      has_embed: false,
-      has_lm_head: false,
-      weights_gib_per_lnc: 14.5,
-      kv_headroom_gib_per_lnc: 7.5,
-      outbound_p2p: [makeLink({ row: 2, col: 3 }, { row: 3, col: 3 }, "south")],
-    },
-    {
-      stage_id: 3,
-      chips: [
-        { row: 3, col: 2 },
-        { row: 3, col: 3 },
-      ],
-      lnc_ids: lncIdsFor([
-        { row: 3, col: 2 },
-        { row: 3, col: 3 },
-      ]),
-      visible_cores_env: "56-63",
-      tp_replica_group: lncIdsFor([
-        { row: 3, col: 2 },
-        { row: 3, col: 3 },
-      ]),
-      layer_start: 58,
-      layer_end: 76,
-      has_embed: false,
-      has_lm_head: false,
-      weights_gib_per_lnc: 14.5,
-      kv_headroom_gib_per_lnc: 7.5,
-      outbound_p2p: [makeLink({ row: 3, col: 2 }, { row: 3, col: 1 }, "west")],
-    },
-    {
-      stage_id: 4,
       chips: [
         { row: 3, col: 0 },
         { row: 3, col: 1 },
@@ -396,13 +360,65 @@ export function buildSimTopologyPreset(
         { row: 3, col: 0 },
         { row: 3, col: 1 },
       ]),
-      layer_start: 77,
-      layer_end: 95,
+      layer_start: 26,
+      layer_end: 39,
+      has_embed: false,
+      has_lm_head: false,
+      weights_gib_per_lnc: 14.5,
+      kv_headroom_gib_per_lnc: 7.5,
+      outbound_p2p: [
+        makeLink({ row: 3, col: 0 }, { row: 3, col: 3 }, "wrap_west"),
+        makeLink({ row: 3, col: 1 }, { row: 3, col: 2 }, "east"),
+      ],
+    },
+    {
+      stage_id: 3,
+      chips: [
+        { row: 3, col: 3 },
+        { row: 3, col: 2 },
+      ],
+      lnc_ids: lncIdsFor([
+        { row: 3, col: 3 },
+        { row: 3, col: 2 },
+      ]),
+      visible_cores_env: "56-63",
+      tp_replica_group: lncIdsFor([
+        { row: 3, col: 3 },
+        { row: 3, col: 2 },
+      ]),
+      layer_start: 39,
+      layer_end: 52,
+      has_embed: false,
+      has_lm_head: false,
+      weights_gib_per_lnc: 14.5,
+      kv_headroom_gib_per_lnc: 7.5,
+      outbound_p2p: [
+        makeLink({ row: 3, col: 3 }, { row: 2, col: 3 }, "north"),
+        makeLink({ row: 3, col: 2 }, { row: 2, col: 2 }, "north"),
+      ],
+    },
+    {
+      stage_id: 4,
+      chips: [
+        { row: 2, col: 3 },
+        { row: 2, col: 2 },
+      ],
+      lnc_ids: lncIdsFor([
+        { row: 2, col: 3 },
+        { row: 2, col: 2 },
+      ]),
+      visible_cores_env: "40-47",
+      tp_replica_group: lncIdsFor([
+        { row: 2, col: 3 },
+        { row: 2, col: 2 },
+      ]),
+      layer_start: 52,
+      layer_end: 64,
       has_embed: false,
       has_lm_head: true,
       weights_gib_per_lnc: 14.5,
       kv_headroom_gib_per_lnc: 7.5,
-      outbound_p2p: [makeLink({ row: 3, col: 0 }, { row: 3, col: 3 }, "wrap_west")],
+      outbound_p2p: [],
     },
   ];
 
@@ -539,7 +555,7 @@ export function buildSimTopologyPreset(
       tp: 8,
       pp: 5,
       dp: 1,
-      chips: [4, 5, 8, 9, 10, 11, 14, 15, 12, 13],
+      chips: [4, 5, 8, 9, 12, 13, 15, 14, 11, 10],
       lnc_share_pct: 62.5,
       kernel_engine: "cpu-sim",
       nki_ops: 0,
@@ -740,15 +756,29 @@ class TelemetryStore {
         throw new Error("Invalid TopologyResponse payload from /v1/topology");
       }
 
-      const initialFrame =
-        topology.mode === "sim"
-          ? buildSimFrame(
-              topology.plan,
-              new Date().toISOString(),
-              topology.plan.slices[0]?.pp_transport ?? "posix_shm_stage_workers",
-              topology.plan.slices[0]?.min_microbatches ?? 5
-            )
-          : null;
+      let initialFrame: TelemetryFrame | null = null;
+      try {
+        const telResp = await fetch(`${API_BASE}/v1/telemetry`, {
+          headers: { Accept: "application/json" },
+        });
+        if (telResp.ok) {
+          const parsedFrame = (await telResp.json()) as TelemetryFrame;
+          if (parsedFrame && typeof parsedFrame.timestamp_utc === "string") {
+            initialFrame = parsedFrame;
+          }
+        }
+      } catch {
+        // Fall back to structural sim frame below when /v1/telemetry is absent (e.g. static smoke server)
+      }
+
+      if (!initialFrame && topology.mode === "sim") {
+        initialFrame = buildSimFrame(
+          topology.plan,
+          new Date().toISOString(),
+          topology.plan.slices[0]?.pp_transport ?? "posix_shm_stage_workers",
+          topology.plan.slices[0]?.min_microbatches ?? 5
+        );
+      }
 
       this.emit({
         liveBackendAvailable: true,
@@ -847,19 +877,55 @@ class TelemetryStore {
         if (this.destroyed || !this.state.liveBackendAvailable) {
           return;
         }
-        const nextAttempt = this.state.wsReconnectAttempt + 1;
-        const backoffMs = Math.min(30_000, 1_000 * Math.pow(2, nextAttempt - 1));
-        this.emit({
-          connectionStatus: "reconnecting",
-          wsReconnectAttempt: nextAttempt,
-        });
-        this.reconnectTimer = window.setTimeout(() => {
-          this.openWebSocket();
-        }, backoffMs);
+        // Gracefully fall back to HTTP GET /v1/telemetry polling when WS is unavailable
+        this.scheduleHttpPoll();
       };
     } catch {
-      this.emit({ connectionStatus: "reconnecting" });
+      this.scheduleHttpPoll();
     }
+  }
+
+  private scheduleHttpPoll(): void {
+    if (this.destroyed || !this.state.liveBackendAvailable) {
+      return;
+    }
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer);
+    }
+    this.reconnectTimer = window.setTimeout(() => {
+      void this.pollTelemetryOnce();
+    }, 2_000);
+  }
+
+  private async pollTelemetryOnce(): Promise<void> {
+    if (this.destroyed || !this.state.liveBackendAvailable) {
+      return;
+    }
+    try {
+      const resp = await fetch(`${API_BASE}/v1/telemetry`, {
+        headers: { Accept: "application/json" },
+      });
+      if (!resp.ok) {
+        throw new Error(`HTTP ${resp.status}`);
+      }
+      const frame = (await resp.json()) as TelemetryFrame;
+      if (frame && typeof frame.timestamp_utc === "string") {
+        this.emit({
+          frame,
+          connectionStatus: "connected",
+          wsReconnectAttempt: 0,
+          uiState: this.resolveUiState(this.state.topology, frame),
+          lastUpdatedUtc: frame.timestamp_utc,
+        });
+      }
+    } catch {
+      const nextAttempt = this.state.wsReconnectAttempt + 1;
+      this.emit({
+        connectionStatus: "reconnecting",
+        wsReconnectAttempt: nextAttempt,
+      });
+    }
+    this.scheduleHttpPoll();
   }
 
   private buildWebSocketUrl(): string {

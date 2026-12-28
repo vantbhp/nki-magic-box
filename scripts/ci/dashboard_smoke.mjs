@@ -91,7 +91,7 @@ function buildSimTopologyPayload() {
               ],
             },
             {
-              stage_id: 4,
+              stage_id: 2,
               chips: [
                 { row: 3, col: 0 },
                 { row: 3, col: 1 },
@@ -99,10 +99,10 @@ function buildSimTopologyPayload() {
               lnc_ids: [48, 49, 50, 51, 52, 53, 54, 55],
               visible_cores_env: "48-55",
               tp_replica_group: [48, 49, 50, 51, 52, 53, 54, 55],
-              layer_start: 77,
-              layer_end: 95,
+              layer_start: 26,
+              layer_end: 39,
               has_embed: false,
-              has_lm_head: true,
+              has_lm_head: false,
               weights_gib_per_lnc: 14.5,
               kv_headroom_gib_per_lnc: 7.5,
               outbound_p2p: [
@@ -113,6 +113,14 @@ function buildSimTopologyPayload() {
                   dst_chip: { row: 3, col: 3 },
                   torus_hops: 1,
                   direction: "wrap_west",
+                },
+                {
+                  src_lnc: 52,
+                  dst_lnc: 56,
+                  src_chip: { row: 3, col: 1 },
+                  dst_chip: { row: 3, col: 2 },
+                  torus_hops: 1,
+                  direction: "east",
                 },
               ],
             },
@@ -175,7 +183,7 @@ function buildSimTopologyPayload() {
         tp: 8,
         pp: 5,
         dp: 1,
-        chips: [4, 5, 8, 9, 10, 11, 14, 15, 12, 13],
+        chips: [4, 5, 8, 9, 12, 13, 15, 14, 11, 10],
         lnc_share_pct: 62.5,
         kernel_engine: "cpu-sim",
         nki_ops: 0,
@@ -344,6 +352,7 @@ async function runLightpandaCheck(baseUrl) {
 
   const requiredMarkers = [
     "NKI Magic Box",
+    "[SIMULATION / GATE-1 CPU DRY-RUN]",
     "SIMULATION MODE — NO TRN2 SILICON",
     "torus-grid",
     "torus-chip-15",

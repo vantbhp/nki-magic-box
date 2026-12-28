@@ -488,3 +488,84 @@ def test_verify_plan_catches_each_invariant_violation() -> None:
     bad_hbm = good_plan.model_copy(deep=True)
     bad_hbm.slices[1].stages[0].kv_headroom_gib_per_lnc = -0.5
     assert verify_plan(bad_hbm, hw)["HBM_fit"] is False
+
+
+def test_canonical_10_4_2_strict_1hop_every_stage_and_contiguous_visible_cores() -> None:
+    """Lock both mandatory CANONICAL_10_4_2 conditions:
+    1. Every stage (2 adjacent chips = 8 LNCs) has 100% contiguous NEURON_RT_VISIBLE_CORES.
+    2. Every transition Stage k -> Stage k+1 is a true 1-hop Torus link (no 2-hop jumps).
+    """
+    hw = load_hardware_profile("trn2_48xlarge")
+    plan = solve_preset(
+        PresetKind.CANONICAL_10_4_2,
+        hw=hw,
+        transport=PPTransportKind.POSIX_SHM_STAGE_WORKERS,
+        strict=True,
+    )
+
+    # 1. Verify 100% contiguous NEURON_RT_VISIBLE_CORES on every stage across every slice
+    for slc in plan.slices:
+        for stage in slc.stages:
+            assert "," not in stage.visible_cores_env, (
+                f"Non-contiguous visible cores on {slc.slice_id} stage {stage.stage_id}: "
+                f"{stage.visible_cores_env}"
+            )
+            parsed = parse_visible_cores(stage.visible_cores_env)
+            assert parsed == sorted(stage.lnc_ids)
+            assert parsed == list(range(parsed[0], parsed[-1] + 1))
+
+    # 2. Verify every consecutive stage transition k -> k+1 in Pool A is strictly 1-hop
+    pool_a = plan.slices[0]
+    assert pool_a.pp_degree == 5
+    assert pool_a.tp_degree == 8
+    for stage_idx in range(pool_a.pp_degree - 1):
+        src_stage = pool_a.stages[stage_idx]
+        dst_stage = pool_a.stages[stage_idx + 1]
+        assert len(src_stage.chips) == 2
+        assert len(dst_stage.chips) == 2
+        assert len(src_stage.outbound_p2p) == 8
+
+        for lnk in src_stage.outbound_p2p:
+            dist = torus_distance(lnk.src_chip, lnk.dst_chip, rows=4, cols=4)
+            assert dist == 1, (
+                f"Stage {stage_idx}->{stage_idx + 1} link {lnk.src_chip}->{lnk.dst_chip} "
+                f"has torus_distance={dist}, expected 1"
+            )
+            assert lnk.torus_hops == 1
+
+        # Verify rank-aligned chip-to-chip hop distance between paired chips is 1
+        for src_chip, dst_chip in zip(src_stage.chips, dst_stage.chips, strict=True):
+            assert torus_distance(src_chip, dst_chip, rows=4, cols=4) == 1
+
+    # 3. Explicitly verify that a diagonal/non-adjacent 2-hop jump like (6,7) -> (8,9) is rejected
+    # at BOTH the Pydantic contract layer (torus_hops <= 1) AND the verify_plan geometry check.
+    from pydantic import ValidationError
+
+    c6, c7 = coord_from_chip_id(6), coord_from_chip_id(7)
+    c8, c9 = coord_from_chip_id(8), coord_from_chip_id(9)
+    assert min(
+        torus_distance(a, b, rows=4, cols=4) for a in (c6, c7) for b in (c8, c9)
+    ) >= 2
+
+    with pytest.raises(ValidationError):
+        P2PLink(
+            src_lnc=lnc_id_for(6, 0),
+            dst_lnc=lnc_id_for(8, 0),
+            src_chip=c6,
+            dst_chip=c8,
+            torus_hops=2,
+            direction="south",
+        )
+
+    bad_jump_plan = plan.model_copy(deep=True)
+    # Even if a caller spoofs torus_hops=1 on diagonal chips c8=(2,0) -> c13=(3,1) (true d=2),
+    # verify_plan MUST reject I4_1hop_p2p.
+    bad_jump_plan.slices[0].stages[1].outbound_p2p[0] = P2PLink(
+        src_lnc=lnc_id_for(8, 0),
+        dst_lnc=lnc_id_for(13, 0),
+        src_chip=coord_from_chip_id(8),
+        dst_chip=coord_from_chip_id(13),
+        torus_hops=1,
+        direction="south",
+    )
+    assert verify_plan(bad_jump_plan, hw)["I4_1hop_p2p"] is False
