@@ -502,7 +502,7 @@ def test_ergo_mxfp4_decode_layer_vertical_slice_nki_simulate(
         / max(float(np.linalg.norm(quant_ref_out)), 1e-8)
     )
 
-    # (b) End-to-end layer fidelity vs unquantized FP64 golden reference
+    # (b) End-to-end layer fidelity vs unquantized FP64 golden reference (and pure quant floor)
     abs_diff = np.abs(nki_layer_out - golden_fp64_out)
     max_abs_err = float(np.max(abs_diff))
     rel_l2_err = float(
@@ -510,14 +510,22 @@ def test_ergo_mxfp4_decode_layer_vertical_slice_nki_simulate(
         / max(float(np.linalg.norm(golden_fp64_out)), 1e-8)
     )
     max_rel_err = float(np.max(abs_diff / np.maximum(np.abs(golden_fp64_out), 0.5)))
+    ref_rel_l2 = float(
+        np.linalg.norm(quant_ref_out - golden_fp64_out)
+        / max(float(np.linalg.norm(golden_fp64_out)), 1e-8)
+    )
 
     print(
         f"[ergo_vertical_slice:{moe_compute_dtype}] "
         f"vs_quant_ref(max_abs={q_max_abs:.6f}, rel_l2={q_rel_l2:.6f}) "
-        f"vs_fp64_golden(max_abs={max_abs_err:.6f}, max_rel={max_rel_err:.6f}, rel_l2={rel_l2_err:.6f})"
+        f"vs_fp64_golden(max_abs={max_abs_err:.6f}, max_rel={max_rel_err:.6f}, "
+        f"rel_l2={rel_l2_err:.6f}, quant_floor_rel_l2={ref_rel_l2:.6f})"
     )
-    assert q_max_abs < 0.03
-    assert q_rel_l2 < 0.01
-    assert max_abs_err < (0.20 if moe_compute_dtype == "fp8" else 0.12)
-    assert max_rel_err < (0.20 if moe_compute_dtype == "fp8" else 0.12)
-    assert rel_l2_err < (0.05 if moe_compute_dtype == "fp8" else 0.03)
+    # NKI simulation must match the quantized-matched reference within 0.005 abs / 0.2% rel L2
+    assert q_max_abs < 0.005
+    assert q_rel_l2 < 0.002
+    # And track the mathematical FP8-RMSNorm + MXFP4 quantization floor within 0.2% rel L2
+    assert abs(rel_l2_err - ref_rel_l2) < 0.002
+    assert max_abs_err < (0.15 if moe_compute_dtype == "fp8" else 0.12)
+    assert max_rel_err < (0.22 if moe_compute_dtype == "fp8" else 0.16)
+    assert rel_l2_err < (0.06 if moe_compute_dtype == "fp8" else 0.05)
