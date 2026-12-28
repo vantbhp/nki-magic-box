@@ -6,7 +6,7 @@ interface TrafficRoutingPanelProps {
 }
 
 function fmtLatency(ms: number | null): string {
-  if (ms === null) return "Chưa có dữ liệu";
+  if (ms === null) return "Not measured";
   return `${ms.toFixed(1)} ms`;
 }
 
@@ -56,7 +56,7 @@ export function TrafficRoutingPanel({ frame }: TrafficRoutingPanelProps) {
         </div>
 
         {routes.length === 0 ? (
-          <span className="caption">Chưa có dữ liệu (no requests dispatched in current session).</span>
+          <span className="caption">Not measured (no requests dispatched in current session).</span>
         ) : (
           routes.map(([backend, count]) => {
             const pct = totalRequests > 0 ? (count / totalRequests) * 100 : 0;

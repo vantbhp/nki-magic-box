@@ -552,3 +552,124 @@ def test_cli_doctor_plan_bench_and_cache_prune_guards(tmp_path: Path) -> None:
         ["cache", "prune", "--s3", "--cache-dir", str(tmp_path)],
     )
     assert prune_refused.exit_code == 2
+
+    # 6. `nki-box up` without --simulate refuses on CPU host (no /dev/neuron*)
+    up_refused = runner.invoke(
+        cli_app,
+        ["up", str(STACKS_DIR / "canonical_10_4_2.yaml")],
+    )
+    assert up_refused.exit_code == 2
+    assert "--simulate" in up_refused.output
+
+
+@pytest.mark.asyncio
+async def test_simulate_dry_run_health_sse_dashboard_built_and_fallback(tmp_path: Path) -> None:
+    """Automated smoke test for `nki-box up <stack.yaml> --simulate` unified server."""
+    stack = _load_stack("canonical_10_4_2.yaml")
+
+    # Case A: Fallback HTML when dashboard/dist is not yet built
+    empty_dist = tmp_path / "missing_dist"
+    app_fallback = create_gateway_app(
+        stack,
+        mode="sim",
+        thinking_secret="sim-smoke-secret",
+        static_dashboard_dir=empty_dist,
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app_fallback), base_url="http://sim-fallback"
+    ) as client:
+        health = await client.get("/health")
+        assert health.status_code == 200
+        hbody = health.json()
+        assert hbody["status"] == "ok"
+        assert hbody["simulation"] is True
+        assert hbody["label"] == "[SIMULATION / GATE-1 CPU DRY-RUN]"
+        assert hbody["dashboard_built"] is False
+        assert hbody["silicon_metrics_available"] is False
+
+        root = await client.get("/")
+        assert root.status_code == 200
+        assert "text/html" in root.headers["content-type"]
+        assert "[SIMULATION / GATE-1 CPU DRY-RUN]" in root.text
+        assert "npm --prefix dashboard run build" in root.text
+
+    # Case B: Built static Dashboard served at / + OpenAI & Anthropic SSE streams + Rule-0 telemetry
+    fake_dist = tmp_path / "built_dist"
+    (fake_dist / "assets").mkdir(parents=True)
+    (fake_dist / "index.html").write_text(
+        "<!doctype html><html><head><title>NKI Magic Box</title></head>"
+        "<body><div id='root'></div><script src='/assets/app.js'></script></body></html>",
+        encoding="utf-8",
+    )
+    (fake_dist / "assets" / "app.js").write_text("console.log('ok');", encoding="utf-8")
+
+    app_built = create_gateway_app(
+        stack,
+        mode="sim",
+        thinking_secret="sim-smoke-secret",
+        static_dashboard_dir=fake_dist,
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app_built), base_url="http://sim-built"
+    ) as client:
+        health = await client.get("/health")
+        assert health.status_code == 200
+        assert health.json()["dashboard_built"] is True
+
+        root = await client.get("/")
+        assert root.status_code == 200
+        assert "<title>NKI Magic Box</title>" in root.text
+
+        asset = await client.get("/assets/app.js")
+        assert asset.status_code == 200
+        assert "console.log('ok');" in asset.text
+
+        # OpenAI SSE streaming carries [SIMULATION / GATE-1 CPU DRY-RUN] header + content
+        oa_sse = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "auto",
+                "messages": [{"role": "user", "content": "Hello Trainium2 dry-run"}],
+                "stream": True,
+                "max_tokens": 32,
+            },
+        )
+        assert oa_sse.status_code == 200
+        assert oa_sse.headers["x-nki-simulation-label"] == "[SIMULATION / GATE-1 CPU DRY-RUN]"
+        oa_events = _parse_sse_events(oa_sse.text)
+        assert oa_events[-1][1] == "[DONE]"
+        oa_text = "".join(
+            json.loads(data)["choices"][0]["delta"].get("content", "")
+            for _, data in oa_events[:-1]
+            if json.loads(data).get("choices")
+        )
+        assert "[SIMULATION / GATE-1 CPU DRY-RUN]" in oa_text
+
+        # Anthropic SSE streaming carries [SIMULATION / GATE-1 CPU DRY-RUN] header + text delta
+        an_sse = await client.post(
+            "/v1/messages",
+            json={
+                "model": "auto",
+                "messages": [{"role": "user", "content": "Hello Anthropic dry-run"}],
+                "stream": True,
+                "max_tokens": 32,
+            },
+        )
+        assert an_sse.status_code == 200
+        assert an_sse.headers["x-nki-simulation-label"] == "[SIMULATION / GATE-1 CPU DRY-RUN]"
+        an_events = _parse_sse_events(an_sse.text)
+        assert an_events[-1][0] == "message_stop"
+        an_text = "".join(
+            json.loads(data)["delta"]["text"]
+            for name, data in an_events
+            if name == "content_block_delta" and json.loads(data)["delta"].get("type") == "text_delta"
+        )
+        assert "[SIMULATION / GATE-1 CPU DRY-RUN]" in an_text
+
+        # Rule 0: Even after serving simulated requests, silicon TTFT/TPOT MUST stay null!
+        tel = (await client.get("/v1/telemetry")).json()
+        assert tel["mode"] == "sim"
+        assert tel["ttft_p50_ms"] is None
+        assert tel["ttft_p90_ms"] is None
+        assert tel["tpot_p50_ms"] is None
+        assert tel["economics"]["measured_tok_s_total"] is None

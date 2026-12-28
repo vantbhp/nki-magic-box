@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Literal, Protocol, cast
 
 from fastapi import FastAPI, HTTPException, Request, Response
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from nki_box.contracts.hardware import ChipCoord, HardwareProfile, load_hardware_profile
@@ -109,6 +109,9 @@ def _collect_user_text(request: CanonicalInferenceRequest) -> str:
     return "\n".join(pieces)
 
 
+SIMULATION_LABEL = "[SIMULATION / GATE-1 CPU DRY-RUN]"
+
+
 class DeterministicSimRunner:
     """Gate-1 CPU simulation runner producing deterministic CanonicalStreamChunk streams.
 
@@ -149,7 +152,7 @@ class DeterministicSimRunner:
         if request.thinking.enabled:
             yield BlockStart(index=block_idx, block_type="thinking")
             thinking_chunks = [
-                f"Analyzing request on {pool.pool_id} ({pool.model_id}). ",
+                f"{SIMULATION_LABEL} Analyzing request on {pool.pool_id} ({pool.model_id}). ",
                 f"Prompt length={len(user_prompt)} chars, tools={len(request.tools)}.",
             ]
             full_thinking = ""
@@ -198,18 +201,17 @@ class DeterministicSimRunner:
 
         yield BlockStart(index=block_idx, block_type="text")
         preview = user_prompt[:160] if user_prompt else "empty prompt"
-        reply_words = (
-            f"[sim:{pool.pool_id}:{pool.model_id}] Acknowledged request: {preview}"
-        ).split(" ")
-        max_words = max(1, min(len(reply_words), request.sampling.max_tokens))
+        tail_words = (f"[{pool.pool_id}:{pool.model_id}] Acknowledged request: {preview}").split(" ")
+        reply_tokens = [SIMULATION_LABEL, *tail_words]
+        max_tokens = max(1, min(len(reply_tokens), request.sampling.max_tokens))
         stop_reason: Literal["end_turn", "max_tokens"] = (
-            "max_tokens" if max_words < len(reply_words) else "end_turn"
+            "max_tokens" if max_tokens < len(reply_tokens) else "end_turn"
         )
 
-        for idx, word in enumerate(reply_words[:max_words]):
+        for idx, token in enumerate(reply_tokens[:max_tokens]):
             if self._token_delay_sec > 0.0:
                 await asyncio.sleep(self._token_delay_sec)
-            piece = word if idx == 0 else f" {word}"
+            piece = token if idx == 0 else f" {token}"
             output_tokens += 1
             yield TextDelta(index=block_idx, text=piece)
 
@@ -538,7 +540,7 @@ def create_gateway_app(
         pool_transport = (
             transport.active_transport.value if (pool.pp or 1) > 1 else PPTransportKind.NONE.value
         )
-        return TransparencyHeaders(
+        hdrs = TransparencyHeaders(
             request_id=request_id,
             backend=resolved_backend,
             spot_state=telemetry.spot_state,
@@ -547,6 +549,9 @@ def create_gateway_app(
             kernel_engine=resolved_engine,
             failover_reason=failover_reason,
         ).to_dict()
+        if mode == "sim":
+            hdrs["X-NKI-Simulation-Label"] = SIMULATION_LABEL
+        return hdrs
 
     def _prepare_request(
         canonical: CanonicalInferenceRequest,
@@ -648,6 +653,25 @@ def create_gateway_app(
                 output_tokens=output_tokens,
                 backend=backend_name,
             )
+
+    candidate_ui = static_dashboard_dir or (
+        Path(__file__).resolve().parents[3] / "dashboard" / "dist"
+    )
+    dashboard_index = candidate_ui / "index.html"
+    dashboard_built = dashboard_index.is_file()
+
+    @app.get("/health")
+    async def health() -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "mode": mode,
+            "simulation": mode == "sim",
+            "label": SIMULATION_LABEL if mode == "sim" else "SILICON",
+            "spot_state": telemetry.spot_state.value,
+            "preset": stack.metadata.preset.value,
+            "dashboard_built": dashboard_built,
+            "silicon_metrics_available": mode != "sim",
+        }
 
     @app.get("/healthz")
     async def healthz() -> dict[str, str]:
@@ -863,11 +887,50 @@ def create_gateway_app(
         payload = await request.json()
         return {"input_tokens": estimate_anthropic_input_tokens(payload)}
 
-    # Optional static Web Dashboard mount at /ui if dashboard/dist exists
-    candidate_ui = static_dashboard_dir or (
-        Path(__file__).resolve().parents[3] / "dashboard" / "dist"
-    )
-    if candidate_ui.is_dir():
+    # Serve compiled Web Dashboard at / (and /ui) when dashboard/dist exists; clean fallback otherwise
+    if dashboard_built:
+        assets_dir = candidate_ui / "assets"
+        if assets_dir.is_dir():
+            app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="dashboard-assets")
         app.mount("/ui", StaticFiles(directory=str(candidate_ui), html=True), name="dashboard-ui")
+
+        @app.get("/", include_in_schema=False)
+        async def dashboard_root() -> Response:
+            return FileResponse(dashboard_index, media_type="text/html; charset=utf-8")
+    else:
+
+        @app.get("/", include_in_schema=False)
+        async def dashboard_fallback() -> HTMLResponse:
+            banner = (
+                f"<p><strong>{SIMULATION_LABEL}</strong> — CPU dry-run active ($0 AWS cost). "
+                "Silicon throughput, TTFT, TPOT, and thermals remain unmeasured (null).</p>"
+                if mode == "sim"
+                else "<p><strong>NKI Magic Box Gateway</strong> — Silicon mode active.</p>"
+            )
+            html = (
+                "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+                "<title>NKI Magic Box Gateway</title>"
+                "<style>body{font-family:system-ui,-apple-system,sans-serif;max-width:760px;"
+                "margin:40px auto;padding:0 20px;line-height:1.55;color:#18181b;background:#fafafa}"
+                "code{background:#e4e4e7;padding:2px 6px;border-radius:4px;font-size:13px}"
+                ".badge{display:inline-block;padding:4px 10px;border-radius:999px;"
+                "background:#fef3c7;color:#92400e;font-weight:600;font-size:12px}</style></head><body>"
+                f"<span class='badge'>{SIMULATION_LABEL if mode == 'sim' else 'SILICON'}</span>"
+                "<h1>NKI Magic Box — Unified API Gateway &amp; Dashboard</h1>"
+                f"{banner}"
+                "<p>Static Web Dashboard assets were not found at <code>dashboard/dist/index.html</code>. "
+                "Build the dashboard SPA to serve the live 4x4 Torus UI at <code>/</code>:</p>"
+                "<pre><code>npm --prefix dashboard ci &amp;&amp; npm --prefix dashboard run build</code></pre>"
+                "<h2>Active Endpoints</h2><ul>"
+                "<li><a href='/health'>GET /health</a></li>"
+                "<li><a href='/v1/topology'>GET /v1/topology</a></li>"
+                "<li><a href='/v1/telemetry'>GET /v1/telemetry</a></li>"
+                "<li><a href='/v1/models'>GET /v1/models</a></li>"
+                "<li><code>POST /v1/chat/completions</code> (OpenAI JSON + SSE streaming)</li>"
+                "<li><code>POST /v1/messages</code> (Anthropic JSON + SSE streaming)</li>"
+                "<li><a href='/docs'>GET /docs</a> (OpenAPI interactive docs)</li>"
+                "</ul></body></html>"
+            )
+            return HTMLResponse(content=html, status_code=200)
 
     return app

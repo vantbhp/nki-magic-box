@@ -120,7 +120,7 @@ export function App() {
           >
             <span className="sim-ribbon__title">
               <span className="sim-dot" aria-hidden="true" />
-              SIMULATION MODE — NO TRN2 SILICON
+              [SIMULATION / GATE-1 CPU DRY-RUN] · SIMULATION MODE — NO TRN2 SILICON
             </span>
             <span className="caption">
               No live gateway telemetry reachable; hardware metrics cannot be measured.

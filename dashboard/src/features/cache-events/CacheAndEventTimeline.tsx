@@ -52,8 +52,12 @@ export function CacheAndEventTimeline({ plan, recentEvents }: CacheAndEventTimel
           recentEvents.slice(0, 10).map((ev, idx) => (
             <li key={idx} className="event-item">
               <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
-                <span className="mono-tech caption">{ev.timestamp ?? "—"}</span>
-                {ev.code && <code style={{ fontSize: 11.5 }}>{ev.code}</code>}
+                <span className="mono-tech caption">
+                  {ev.timestamp ?? ev.timestamp_utc ?? "—"}
+                </span>
+                {(ev.code ?? ev.event) && (
+                  <code style={{ fontSize: 11.5 }}>{ev.code ?? ev.event}</code>
+                )}
                 {ev.level && (
                   <span
                     className={`pill ${
@@ -68,7 +72,9 @@ export function CacheAndEventTimeline({ plan, recentEvents }: CacheAndEventTimel
                   </span>
                 )}
               </div>
-              <span style={{ fontSize: 13 }}>{ev.message ?? JSON.stringify(ev)}</span>
+              <span style={{ fontSize: 13 }}>
+                {ev.message ?? ev.detail ?? JSON.stringify(ev)}
+              </span>
             </li>
           ))
         )}

@@ -19,7 +19,7 @@ export function EconomicsPanel({ economics }: EconomicsPanelProps) {
           <span className="caption">
             AZ:{" "}
             <span className="mono-tech">
-              {economics.availability_zone ?? "Chưa cấu hình"}
+              {economics.availability_zone ?? "Unconfigured (CPU dry-run)"}
             </span>
           </span>
         </div>
@@ -35,7 +35,7 @@ export function EconomicsPanel({ economics }: EconomicsPanelProps) {
             }
           >
             {economics.spot_hourly_rate_usd === null
-              ? "Chưa cấu hình"
+              ? "Unconfigured"
               : `$${economics.spot_hourly_rate_usd.toFixed(2)}/h`}
           </span>
         </div>
@@ -48,7 +48,7 @@ export function EconomicsPanel({ economics }: EconomicsPanelProps) {
             }
           >
             {economics.measured_tok_s_total === null
-              ? "Chưa có dữ liệu"
+              ? "Not measured (Gate 2)"
               : `${economics.measured_tok_s_total.toFixed(1)} tok/s`}
           </span>
           {economics.measured_tok_s_output !== null && (
@@ -66,7 +66,7 @@ export function EconomicsPanel({ economics }: EconomicsPanelProps) {
             }
           >
             {economics.effective_usd_per_1m_output === null
-              ? "Chưa có dữ liệu"
+              ? "Not measured (Gate 2)"
               : `$${economics.effective_usd_per_1m_output.toFixed(3)}`}
           </span>
           {economics.effective_usd_per_1m_total !== null && (
@@ -84,7 +84,7 @@ export function EconomicsPanel({ economics }: EconomicsPanelProps) {
         </span>
         {poolEntries.length === 0 ? (
           <span className="caption">
-            Chưa cấu hình (awaiting live EC2 Spot hourly rate from control plane).
+            Unconfigured (awaiting live EC2 Spot hourly rate from control plane).
           </span>
         ) : (
           poolEntries.map(([poolId, usdPerHr]) => {
@@ -139,7 +139,7 @@ export function EconomicsPanel({ economics }: EconomicsPanelProps) {
             Overflow Ratio:{" "}
             <span className="mono-tech">
               {economics.overflow_token_ratio_pct === null
-                ? "Chưa có dữ liệu"
+                ? "Not measured"
                 : `${economics.overflow_token_ratio_pct.toFixed(1)}%`}
             </span>
           </span>
@@ -148,8 +148,8 @@ export function EconomicsPanel({ economics }: EconomicsPanelProps) {
 
       <footer className="caption" style={{ borderTop: "1px solid var(--border-hairline)", paddingTop: 8 }}>
         Unit economics grounding: Computed strictly from real metered token counters and verified
-        EC2 Spot pricing. Unmeasured metrics stay null (“Chưa có dữ liệu”) until live silicon
-        traffic flows.
+        EC2 Spot pricing. Unmeasured metrics stay null ("Not measured") until live silicon traffic
+        flows in Gate 2.
       </footer>
     </section>
   );

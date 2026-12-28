@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Typer + Rich CLI for NKI Magic Box (`plan`, `launch`, `bench`, `cache`, `doctor`)."""
+"""Typer + Rich CLI for NKI Magic Box (`plan`, `up`, `launch`, `bench`, `cache`, `doctor`)."""
 
 from __future__ import annotations
 
@@ -28,7 +28,11 @@ from nki_box.contracts.hardware import HardwareProfile, load_hardware_profile
 from nki_box.contracts.ir import PoolConfig, StackConfig
 from nki_box.contracts.kernel import KernelPolicy
 from nki_box.contracts.placement import PlacementPlan, PPTransportKind, PresetKind
-from nki_box.gateway.app import _fallback_build_plan_from_stack, create_gateway_app
+from nki_box.gateway.app import (
+    SIMULATION_LABEL,
+    _fallback_build_plan_from_stack,
+    create_gateway_app,
+)
 
 app = typer.Typer(
     name="nki-box",
@@ -255,6 +259,64 @@ def cmd_plan(
 
     if has_violation:
         raise typer.Exit(code=2)
+
+
+@app.command("up")
+def cmd_up(
+    stack_yaml: Path = typer.Argument(..., help="Path to MagicBoxStack YAML file."),
+    simulate: bool = typer.Option(
+        False,
+        "--simulate",
+        help=(
+            "Run interactive Gate-1 CPU Dry-Run ($0 AWS cost): serves OpenAI/Anthropic API "
+            "(with SSE streaming) + live Web Dashboard on a single FastAPI port."
+        ),
+    ),
+    host: str = typer.Option("127.0.0.1", "--host", help="Bind host address."),
+    port: int = typer.Option(8000, "--port", help="Bind TCP port."),
+    kernel_policy: KernelPolicy | None = typer.Option(
+        None,
+        "--kernel-policy",
+        help="Override kernel dispatch policy for all pools.",
+    ),
+) -> None:
+    """Start the unified NKI Magic Box API Gateway + Web Dashboard (`--simulate` for $0 CPU dry-run)."""
+    stack = _load_stack(stack_yaml)
+    if kernel_policy is not None:
+        updated_pools = [
+            p.model_copy(update={"kernel_policy": kernel_policy}) for p in stack.pools
+        ]
+        stack = stack.model_copy(update={"pools": updated_pools})
+
+    has_silicon = bool(detect_neuron_devices()) and _check_nki_sdk_available()
+    if not simulate and not has_silicon:
+        console.print(
+            "[red]No physical /dev/neuron* Trainium silicon detected.[/red] "
+            "Pass [bold]--simulate[/bold] to launch the interactive Gate-1 CPU Dry-Run "
+            "($0 AWS cost, clearly labeled [SIMULATION / GATE-1 CPU DRY-RUN])."
+        )
+        raise typer.Exit(code=2)
+
+    resolved_mode: Literal["silicon", "sim"] = "sim" if simulate else "silicon"
+    gateway_app = create_gateway_app(stack, mode=resolved_mode)
+    if resolved_mode == "sim":
+        console.print(
+            f"[yellow]{SIMULATION_LABEL}[/yellow] "
+            f"Unified Gateway + Dashboard on http://{host}:{port}/ "
+            f"(preset={stack.metadata.preset.value}, $0 AWS cost — silicon metrics unmeasured)"
+        )
+        console.print(
+            f"  Dashboard:  http://{host}:{port}/\n"
+            f"  Health:     http://{host}:{port}/health\n"
+            f"  OpenAI API: http://{host}:{port}/v1/chat/completions\n"
+            f"  Anthropic:  http://{host}:{port}/v1/messages"
+        )
+    else:
+        console.print(
+            f"[green]NKI Magic Box Silicon Engine[/green] starting on http://{host}:{port}/ "
+            f"(preset={stack.metadata.preset.value})"
+        )
+    uvicorn.run(gateway_app, host=host, port=port)
 
 
 @app.command("launch")

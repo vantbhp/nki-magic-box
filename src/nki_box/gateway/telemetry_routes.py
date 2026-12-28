@@ -90,6 +90,11 @@ class GatewayTelemetryState:
         )
         self._availability_zone: str | None = None
         self._overflow_spend_session_usd: float = 0.0
+        if mode == "sim":
+            self.record_event(
+                "simulation_dry_run_active",
+                "[SIMULATION / GATE-1 CPU DRY-RUN] CPU dry-run active; all silicon metrics remain unmeasured (null).",
+            )
 
     def record_event(self, event_type: str, detail: str) -> None:
         self._recent_events.append(
@@ -140,8 +145,9 @@ class GatewayTelemetryState:
                 "cpu-sim" if self.mode == "sim" else "nki-native",
             )
             for stage in slc.stages:
+                stage_label = stage.stage_id if slc.pp_degree > 1 else None
                 for coord in stage.chips:
-                    chip_map[coord.chip_id] = (slc.pool_id, stage.stage_id, engine)
+                    chip_map[coord.chip_id] = (slc.pool_id, stage_label, engine)
 
         frames: list[ChipTelemetry] = []
         for chip_id in range(self.plan.total_chips):
@@ -229,9 +235,9 @@ class GatewayTelemetryState:
             instance_id=self.instance_id,
             drain_seconds_remaining=self.drain_seconds_remaining(),
             in_flight_requests=occ.active_microbatches,
-            ttft_p50_ms=_percentile(self._ttft_ms, 50.0),
-            ttft_p90_ms=_percentile(self._ttft_ms, 90.0),
-            tpot_p50_ms=_percentile(self._tpot_ms, 50.0),
+            ttft_p50_ms=None if self.mode == "sim" else _percentile(self._ttft_ms, 50.0),
+            ttft_p90_ms=None if self.mode == "sim" else _percentile(self._ttft_ms, 90.0),
+            tpot_p50_ms=None if self.mode == "sim" else _percentile(self._tpot_ms, 50.0),
             backend_request_counts=dict(self._backend_counts),
             chips=chips,
             host_hub=host_hub_telemetry,

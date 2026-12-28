@@ -9,7 +9,7 @@ interface ChipInspectorDrawerProps {
 }
 
 function fmtNum(val: number | null, suffix: string, digits = 1): string {
-  if (val === null) return "Chưa có dữ liệu";
+  if (val === null) return "Not measured";
   return `${val.toFixed(digits)}${suffix}`;
 }
 
@@ -53,7 +53,7 @@ export function ChipInspectorDrawer({
             <span className="caption">HBM3e Used</span>
             <span className={chip.hbm_used_gib === null ? "kpi-value--unmeasured" : "kpi-value"}>
               {chip.hbm_used_gib === null
-                ? "Chưa có dữ liệu"
+                ? "Not measured"
                 : `${chip.hbm_used_gib.toFixed(1)} / ${chip.hbm_total_gib.toFixed(0)} GiB`}
             </span>
           </div>
@@ -68,7 +68,7 @@ export function ChipInspectorDrawer({
             <span
               className={chip.neuronlink_errors === null ? "kpi-value--unmeasured" : "kpi-value"}
             >
-              {chip.neuronlink_errors === null ? "Chưa có dữ liệu" : String(chip.neuronlink_errors)}
+              {chip.neuronlink_errors === null ? "Not measured" : String(chip.neuronlink_errors)}
             </span>
           </div>
           <div className="kpi-box">
@@ -108,7 +108,7 @@ export function ChipInspectorDrawer({
         <div className="kpi-box">
           <span className="caption">Compiled .neff SHA-256 Prefix</span>
           <code style={{ fontSize: 12.5, color: "var(--text-primary)", wordBreak: "break-all" }}>
-            {chip.neff_sha256_prefix ?? "Chưa có dữ liệu"}
+            {chip.neff_sha256_prefix ?? "Not compiled on silicon"}
           </code>
         </div>
 

@@ -73,7 +73,7 @@ export function SpotLifecycleBanner({
         >
           <span className="sim-ribbon__title">
             <span className="sim-dot" aria-hidden="true" />
-            SIMULATION MODE — NO TRN2 SILICON
+            [SIMULATION / GATE-1 CPU DRY-RUN] · SIMULATION MODE — NO TRN2 SILICON
           </span>
           <span className="caption">
             {offlinePreviewActive
@@ -92,7 +92,7 @@ export function SpotLifecycleBanner({
               <span className="pill pill--danger">
                 ITN Countdown:{" "}
                 <span className="mono-tech">
-                  {drainSecondsRemaining !== null ? `${drainSecondsRemaining}s` : "Chưa có dữ liệu"}
+                  {drainSecondsRemaining !== null ? `${drainSecondsRemaining}s` : "Not measured"}
                 </span>
               </span>
             )}
@@ -100,7 +100,7 @@ export function SpotLifecycleBanner({
           <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
             <span className="caption">
               Instance:{" "}
-              <span className="mono-tech">{instanceId ?? "Chưa có dữ liệu"}</span>
+              <span className="mono-tech">{instanceId ?? "Not attached (CPU dry-run)"}</span>
             </span>
             <span className="caption">
               Mode: <strong style={{ color: "var(--text-primary)" }}>{mode.toUpperCase()}</strong>

@@ -7,7 +7,7 @@ interface HostHubPanelProps {
 }
 
 function fmtMs(val: number | null): string {
-  if (val === null) return "Chưa có dữ liệu";
+  if (val === null) return "Not measured";
   return `${val.toFixed(1)} ms`;
 }
 
@@ -45,7 +45,7 @@ export function HostHubPanel({ hostHub, hydration }: HostHubPanelProps) {
             Micro-Batch Occupancy (M &gt;= {minMicro})
           </span>
           <span className="mono-tech" style={{ fontSize: 12.5 }}>
-            {activeMicro === null ? "Chưa có dữ liệu" : `${activeMicro} / ${minMicro}`}
+            {activeMicro === null ? "Not measured" : `${activeMicro} / ${minMicro}`}
           </span>
         </div>
         <div className="meter-track">
@@ -64,7 +64,7 @@ export function HostHubPanel({ hostHub, hydration }: HostHubPanelProps) {
             SHM Hop:{" "}
             <span className="mono-tech">
               {hostHub.shm_hop_latency_us === null
-                ? "Chưa có dữ liệu"
+                ? "Not measured"
                 : `${hostHub.shm_hop_latency_us.toFixed(1)} µs`}
             </span>
           </span>
@@ -73,7 +73,7 @@ export function HostHubPanel({ hostHub, hydration }: HostHubPanelProps) {
           Host DDR5 KV Offload:{" "}
           <span className="mono-tech">
             {hostHub.host_kv_offload_used_gib === null
-              ? "Chưa có dữ liệu"
+              ? "Not measured"
               : `${hostHub.host_kv_offload_used_gib.toFixed(1)} GiB`}
           </span>
         </div>
@@ -98,7 +98,7 @@ export function HostHubPanel({ hostHub, hydration }: HostHubPanelProps) {
               {hostHub.plugins.length === 0 ? (
                 <tr>
                   <td colSpan={4} className="caption">
-                    Chưa có dữ liệu plugin.
+                    No plugin telemetry yet.
                   </td>
                 </tr>
               ) : (
@@ -112,7 +112,7 @@ export function HostHubPanel({ hostHub, hydration }: HostHubPanelProps) {
                     </td>
                     <td className="mono-tech" style={{ fontSize: 12 }}>
                       {plugin.p50_ms === null && plugin.p95_ms === null
-                        ? "Chưa có dữ liệu"
+                        ? "Not measured"
                         : `${fmtMs(plugin.p50_ms)} / ${fmtMs(plugin.p95_ms)}`}
                     </td>
                     <td className="mono-tech" style={{ fontSize: 12 }}>
@@ -141,7 +141,7 @@ export function HostHubPanel({ hostHub, hydration }: HostHubPanelProps) {
           <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12 }}>
             <span>Compiled .neff Cache</span>
             <span className="mono-tech">
-              {hydration.neff_pct === null ? "Chưa có dữ liệu" : `${hydration.neff_pct.toFixed(1)}%`}
+              {hydration.neff_pct === null ? "Not measured" : `${hydration.neff_pct.toFixed(1)}%`}
             </span>
           </div>
           <div className="meter-track">
@@ -154,7 +154,7 @@ export function HostHubPanel({ hostHub, hydration }: HostHubPanelProps) {
             <span>Model Weights ({totalWeightsGb})</span>
             <span className="mono-tech">
               {hydration.weights_pct === null
-                ? "Chưa có dữ liệu"
+                ? "Not measured"
                 : `${hydration.weights_pct.toFixed(1)}%`}
             </span>
           </div>
@@ -167,7 +167,7 @@ export function HostHubPanel({ hostHub, hydration }: HostHubPanelProps) {
           Throughput:{" "}
           <span className="mono-tech">
             {hydration.measured_mib_s === null
-              ? "Chưa có dữ liệu"
+              ? "Not measured"
               : `${hydration.measured_mib_s.toFixed(0)} MiB/s`}
           </span>
           {hydration.hydrated_gib !== null && hydration.total_gib !== null && (
