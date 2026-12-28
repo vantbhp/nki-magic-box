@@ -3,7 +3,7 @@
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "nki-magic-box-edge-cp",
   "main": "src/index.ts",
-  "compatibility_date": "2026-12-01",
+  "compatibility_date": "2026-12-28",
   "workers_dev": false,
   "observability": {
     "enabled": true,

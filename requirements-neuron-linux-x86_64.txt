@@ -5,6 +5,6 @@
 --extra-index-url https://download.pytorch.org/whl/cpu
 --extra-index-url https://pip.repos.neuron.amazonaws.com
 
-torch>=2.5.0
+torch>=2.10.0
 neuronx-cc==2.*
-nki>=0.3.0
+nki>=0.8.0
