@@ -19,6 +19,7 @@ import httpx
 import typer
 import uvicorn
 import yaml
+from rich import box
 from rich.console import Console
 from rich.table import Table
 
@@ -226,16 +227,18 @@ def cmd_plan(
         typer.echo(json.dumps(payload, indent=2))
     else:
         table = Table(
-            title=f"NKI Magic Box Plan: {stack.metadata.name} ({hw_profile.instance_type}, {hw_profile.silicon.value})"
+            title=f"NKI Magic Box Plan: {stack.metadata.name} ({hw_profile.instance_type}, {hw_profile.silicon.value})",
+            box=box.SIMPLE,
+            title_justify="left",
         )
-        table.add_column("Slice", style="cyan")
-        table.add_column("Pool")
-        table.add_column("Model")
-        table.add_column("TP×PP×DP")
-        table.add_column("Visible LNCs")
-        table.add_column("Share %", justify="right")
-        table.add_column("HBM (GiB)", justify="right")
-        table.add_column("Transport")
+        table.add_column("Slice", style="cyan", no_wrap=True)
+        table.add_column("Pool", no_wrap=True)
+        table.add_column("Model", no_wrap=True)
+        table.add_column("TP×PP×DP", no_wrap=True)
+        table.add_column("Visible LNCs", no_wrap=True)
+        table.add_column("Share", justify="right", no_wrap=True)
+        table.add_column("HBM GiB", justify="right", no_wrap=True)
+        table.add_column("Transport", no_wrap=True)
 
         for slc in plan.slices:
             table.add_row(
@@ -248,14 +251,19 @@ def cmd_plan(
                 f"{slc.total_hbm_gib:.1f}",
                 slc.pp_transport.value,
             )
-        console.print(table)
+        plan_console = (
+            console
+            if console.width >= 124
+            else Console(width=124, force_terminal=False)
+        )
+        plan_console.print(table)
 
-        inv_table = Table(title="Placement Invariants")
-        inv_table.add_column("Invariant")
-        inv_table.add_column("Status")
+        inv_table = Table(title="Placement Invariants", box=box.SIMPLE, title_justify="left")
+        inv_table.add_column("Invariant", no_wrap=True)
+        inv_table.add_column("Status", no_wrap=True)
         for name, passed in plan.invariants_verified.items():
             inv_table.add_row(name, "[green]PASS[/green]" if passed else "[red]FAIL[/red]")
-        console.print(inv_table)
+        plan_console.print(inv_table)
 
     if has_violation:
         raise typer.Exit(code=2)

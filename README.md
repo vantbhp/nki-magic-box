@@ -106,27 +106,26 @@ uv run python scripts/ci/check_clean_room.py
 uv run python scripts/ci/anti_mockup_check.py
 ```
 
-Observed output from `uv run nki-box plan configs/stacks/canonical_10_4_2.yaml --strict` (abridged):
+Observed output from `uv run nki-box plan configs/stacks/canonical_10_4_2.yaml --strict`:
 
 ```text
-     NKI Magic Box Plan: canonical-10-4-2-production (trn2.48xlarge, trn2)
-┏━━━━━━━━━┳━━━━━━━━┳━━━━━━━━━┳━━━━━━━━━┳━━━━━━━━━┳━━━━━━━━━┳━━━━━━━━━┳━━━━━━━━━┓
-┃ Slice   ┃ Pool   ┃ Model   ┃ TP×PP×… ┃ Visible ┃ Share % ┃ HBM GiB ┃ Transp… ┃
-┡━━━━━━━━━╇━━━━━━━━╇━━━━━━━━━╇━━━━━━━━━╇━━━━━━━━━╇━━━━━━━━━╇━━━━━━━━━╇━━━━━━━━━┩
-│ pool_a… │ pool_a │ ergo-1… │ 8×5×1   │ 16-23,… │   62.5% │   960.0 │ posix_… │
-│ pool_b… │ pool_b │ qwen2.… │ 16×1×1  │ 0-15    │   25.0% │   384.0 │ none    │
-│ pool_c… │ pool_c │ bge-m3… │ 8×1×1   │ 24-31   │   12.5% │   192.0 │ none    │
-└─────────┴────────┴─────────┴─────────┴─────────┴─────────┴─────────┴─────────┘
-    Placement Invariants
-┏━━━━━━━━━━━━━━━━━━┳━━━━━━━━┓
-┃ Invariant        ┃ Status ┃
-┡━━━━━━━━━━━━━━━━━━╇━━━━━━━━┩
-│ I1_pow2_groups   │ PASS   │
-│ I2_torus_strides │ PASS   │
-│ I3_disjoint      │ PASS   │
-│ I4_1hop_p2p      │ PASS   │
-│ HBM_fit          │ PASS   │
-└──────────────────┴────────┘
+NKI Magic Box Plan: canonical-10-4-2-production (trn2.48xlarge, trn2)
+
+  Slice                  Pool     Model             TP×PP×DP   Visible LNCs   Share   HBM GiB   Transport
+ ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  pool_a_snake_pp5_tp8   pool_a   ergo-1.1t-mxfp4   8×5×1      16-23,32-63    62.5%     960.0   posix_shm_stage_workers
+  pool_b_row0_tp16       pool_b   qwen2.5-72b-fp8   16×1×1     0-15           25.0%     384.0   none
+  pool_c_row1e_tp8       pool_c   bge-m3-bf16       8×1×1      24-31          12.5%     192.0   none
+
+Placement Invariants
+
+  Invariant          Status
+ ───────────────────────────
+  I1_pow2_groups     PASS
+  I2_torus_strides   PASS
+  I3_disjoint        PASS
+  I4_1hop_p2p        PASS
+  HBM_fit            PASS
 ```
 
 In `--simulate` mode, `/health`, SSE response payloads, `X-NKI-Simulation-Label` headers, and the Dashboard ribbon are stamped `[SIMULATION / GATE-1 CPU DRY-RUN]`, and all hardware telemetry fields remain `null`.
