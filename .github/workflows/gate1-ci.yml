@@ -130,7 +130,7 @@ jobs:
 
       - name: Run NKI CPU Simulation Suite (NKI_SIMULATOR=1, zero silent fallback)
         run: |
-          NKI_SIMULATOR=1 uv run --no-sync pytest tests/sim -v
+          NKI_SIMULATOR=1 uv run --no-sync pytest tests/sim -v -rP
 
   nki-compile:
     name: "3b. NKI Real Kernel Compile (trn2 LNC=2 .neff)"

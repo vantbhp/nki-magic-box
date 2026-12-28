@@ -82,6 +82,8 @@ def _make_mxfp4_inputs(*, use_fp8_double_row: bool, use_scalar_alu_dequant: bool
         {
             "use_fp8_double_row": use_fp8_double_row,
             "use_scalar_alu_dequant": use_scalar_alu_dequant,
+            "fp8_x_scale": 0.004 if use_fp8_double_row else 1.0,
+            "fp8_w_scale": 0.004 if use_fp8_double_row else 1.0,
         },
     )
 
@@ -120,6 +122,15 @@ REAL_KERNEL_SPECS: tuple[RealKernelCompileSpec, ...] = (
         kernel_factory=get_trn2_mxfp4_nki_kernel,
         build_inputs=lambda: _make_mxfp4_inputs(
             use_fp8_double_row=False, use_scalar_alu_dequant=False
+        ),
+    ),
+    RealKernelCompileSpec(
+        kernel_id="trn2_mxfp4_fused_gemm_bf16_alu",
+        kernel_source="nki_box.kernels.mxfp4.trn2_fused_moe_gemm:_trn2_mxfp4_fused_gemm_kernel",
+        description="Real @nki.jit MXFP4 SCALAR_ALU_U32 + BF16 TensorE GEMM (M=64, K=128, N=256)",
+        kernel_factory=get_trn2_mxfp4_nki_kernel,
+        build_inputs=lambda: _make_mxfp4_inputs(
+            use_fp8_double_row=False, use_scalar_alu_dequant=True
         ),
     ),
     RealKernelCompileSpec(
@@ -179,13 +190,27 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _scale_bytes(value: float, unit: str) -> int:
+    u = unit.lower()
+    if u in ("b", "byte", "bytes"):
+        return int(round(value))
+    if u in ("kb", "kib"):
+        return int(round(value * 1024))
+    if u in ("mb", "mib"):
+        return int(round(value * 1024 * 1024))
+    if u in ("gb", "gib"):
+        return int(round(value * 1024 * 1024 * 1024))
+    return int(round(value))
+
+
 def extract_sbuf_spill_from_logs(
     artifacts_dir: Path,
 ) -> tuple[int | None, str, str | None, list[str]]:
     """Inspect real `neuronx-cc` log files in `artifacts_dir` for SBUF spill byte reports.
 
-    Returns `(spill_bytes, evidence_summary, ncc_log_path, matched_spill_lines)`.
-    Never fabricates `0` if no `neuronx-cc` compiler log file exists.
+    Parses explicit `neuronx-cc` `[OOMChecker]` (`including <N><unit> anticipated spills from SB`)
+    and `[BackendDriver]` (`Peak scratchpad usage: <N>`) lines, failing closed (`None`) if no
+    explicit numeric compiler memory/spill report is present.
     """
     candidates = [
         artifacts_dir / "log-neuron-cc.txt",
@@ -207,63 +232,59 @@ def extract_sbuf_spill_from_logs(
     matched_lines = [
         line.strip()
         for line in combined.splitlines()
-        if re.search(r"\bspill", line, re.IGNORECASE)
+        if re.search(r"anticipated spills from SB|Peak scratchpad usage:", line, re.IGNORECASE)
     ]
 
-    byte_patterns = (
-        re.compile(r"sbuf[_\s]+spill(?:ed)?[_\s]*bytes?\s*[:=]\s*(\d+)", re.IGNORECASE),
-        re.compile(r"total\s+(?:sbuf\s+)?spill\s+size\s*[:=]\s*(\d+)\s*(?:B|bytes?)\b", re.IGNORECASE),
-        re.compile(r"spilled\s+(\d+)\s*(?:B|bytes?)\b", re.IGNORECASE),
-        re.compile(r"spill\s*[:=]\s*(\d+)\s*(?:B|bytes?)\b", re.IGNORECASE),
+    # Exact neuronx-cc 2.x patterns:
+    #   [OOMChecker]: HBM peak internal usage: 0B (including 0B anticipated spills from SB)
+    #   [BackendDriver]: Peak scratchpad usage: 0
+    unit_patterns = (
+        re.compile(
+            r"including\s+(\d+(?:\.\d+)?)\s*(B|KB|KiB|MB|MiB|GB|GiB)\s+anticipated\s+spills\s+from\s+SB",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"sbuf[_\s]+spill(?:ed)?[_\s]*bytes?\s*[:=]\s*(\d+(?:\.\d+)?)\s*(B|bytes?|KB|KiB|MB|MiB|GB|GiB)?\b",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"total\s+(?:sbuf\s+)?spill\s+size\s*[:=]\s*(\d+(?:\.\d+)?)\s*(B|bytes?|KB|KiB|MB|MiB|GB|GiB)\b",
+            re.IGNORECASE,
+        ),
     )
-    kib_patterns = (
-        re.compile(r"(?:sbuf\s+)?spill(?:ed)?[^\n]*?(\d+(?:\.\d+)?)\s*(?:KB|KiB)\b", re.IGNORECASE),
-    )
-    mib_patterns = (
-        re.compile(r"(?:sbuf\s+)?spill(?:ed)?[^\n]*?(\d+(?:\.\d+)?)\s*(?:MB|MiB)\b", re.IGNORECASE),
-    )
+    scratchpad_pattern = re.compile(r"Peak\s+scratchpad\s+usage:\s*(\d+)\b", re.IGNORECASE)
 
-    total_bytes = 0
-    found_numeric = False
-    for pat in byte_patterns:
+    max_spill_bytes = 0
+    oom_matches = 0
+    for pat in unit_patterns:
         for m in pat.finditer(combined):
-            total_bytes = max(total_bytes, int(m.group(1)))
-            found_numeric = True
-    if not found_numeric:
-        for pat in kib_patterns:
-            for m in pat.finditer(combined):
-                total_bytes = max(total_bytes, int(round(float(m.group(1)) * 1024)))
-                found_numeric = True
-    if not found_numeric:
-        for pat in mib_patterns:
-            for m in pat.finditer(combined):
-                total_bytes = max(total_bytes, int(round(float(m.group(1)) * 1024 * 1024)))
-                found_numeric = True
+            val = float(m.group(1))
+            unit = m.group(2) or "B"
+            max_spill_bytes = max(max_spill_bytes, _scale_bytes(val, unit))
+            oom_matches += 1
 
-    if found_numeric:
-        return (
-            total_bytes,
-            f"parsed {total_bytes} B from {primary_log.name}",
-            str(primary_log),
-            matched_lines[:20],
-        )
+    scratchpad_matches = 0
+    max_scratchpad_bytes = 0
+    for m in scratchpad_pattern.finditer(combined):
+        max_scratchpad_bytes = max(max_scratchpad_bytes, int(m.group(1)))
+        scratchpad_matches += 1
 
-    # Check for explicit non-zero spill counter lines without byte units
-    nonzero_spill_warning = any(
-        re.search(r"(?:spilled|spill_size|num_spills)\s*[:=]?\s*[1-9]", ln, re.IGNORECASE)
-        for ln in matched_lines
-    )
-    if nonzero_spill_warning:
+    if oom_matches > 0 or scratchpad_matches > 0:
+        reported_bytes = max(max_spill_bytes, max_scratchpad_bytes)
         return (
-            None,
-            f"non-zero spill indicator without byte count in {primary_log.name}",
+            reported_bytes,
+            (
+                f"parsed {reported_bytes} B from {primary_log.name} "
+                f"(OOMChecker SB spills={max_spill_bytes} B [{oom_matches} hits], "
+                f"BackendDriver peak scratchpad={max_scratchpad_bytes} B [{scratchpad_matches} hits])"
+            ),
             str(primary_log),
             matched_lines[:20],
         )
 
     return (
-        0,
-        f"{primary_log.name} present ({primary_log.stat().st_size} B, 0 spill entries)",
+        None,
+        f"no [OOMChecker] SB spill or [BackendDriver] scratchpad line found in {primary_log.name}",
         str(primary_log),
         matched_lines[:20],
     )

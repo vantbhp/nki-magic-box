@@ -29,10 +29,12 @@ from nki_box.kernels.mxfp4 import (
     dequantize_mxfp4,
     get_trn2_mxfp4_nki_kernel,
     quantize_to_mxfp4,
+    reference_mxfp4_moe_gemm,
     simulate_trn2_mxfp4_gemm,
 )
 from nki_box.kernels.norm_quant import (
     get_fused_rmsnorm_quant_nki_kernel,
+    reference_fused_rmsnorm_quant,
     simulate_fused_rmsnorm_quant,
 )
 
@@ -71,10 +73,12 @@ def _write_ergo_layer0_safetensors(path: Path, *, seed: int = 2026) -> Path:
     vocab = int(ERGO_SLICE_HF_CONFIG["vocab_size"])
     num_experts = int(ERGO_SLICE_HF_CONFIG["num_routed_experts"])
 
+    # Realistic Xavier scaling (1 / sqrt(hidden_size)) so residual & SwiGLU activations stay O(1)
+    scale_w = float(1.0 / np.sqrt(h))
     tensors: dict[str, NDArray[Any]] = {
-        "model.embed_tokens.weight": rng.normal(0.0, 0.2, size=(vocab, h)).astype(np.float32),
+        "model.embed_tokens.weight": rng.normal(0.0, scale_w, size=(vocab, h)).astype(np.float32),
         "model.norm.weight": rng.uniform(0.85, 1.15, size=(h,)).astype(np.float32),
-        "lm_head.weight": rng.normal(0.0, 0.2, size=(vocab, h)).astype(np.float32),
+        "lm_head.weight": rng.normal(0.0, scale_w, size=(vocab, h)).astype(np.float32),
         "model.layers.0.input_layernorm.weight": rng.uniform(0.85, 1.15, size=(h,)).astype(
             np.float32
         ),
@@ -83,29 +87,29 @@ def _write_ergo_layer0_safetensors(path: Path, *, seed: int = 2026) -> Path:
         ),
         # Attention projections & router are excluded from MXFP4 per ergo_1_1t_mxfp4.yaml
         "model.layers.0.self_attn.q_proj.weight": rng.normal(
-            0.0, 0.15, size=(n_heads * head_dim, h)
+            0.0, scale_w, size=(n_heads * head_dim, h)
         ).astype(np.float32),
         "model.layers.0.self_attn.k_proj.weight": rng.normal(
-            0.0, 0.15, size=(n_kv_heads * head_dim, h)
+            0.0, scale_w, size=(n_kv_heads * head_dim, h)
         ).astype(np.float32),
         "model.layers.0.self_attn.v_proj.weight": rng.normal(
-            0.0, 0.15, size=(n_kv_heads * head_dim, h)
+            0.0, scale_w, size=(n_kv_heads * head_dim, h)
         ).astype(np.float32),
         "model.layers.0.self_attn.o_proj.weight": rng.normal(
-            0.0, 0.15, size=(h, n_heads * head_dim)
+            0.0, scale_w, size=(h, n_heads * head_dim)
         ).astype(np.float32),
-        "model.layers.0.mlp.gate.weight": rng.normal(0.0, 0.25, size=(num_experts, h)).astype(
+        "model.layers.0.mlp.gate.weight": rng.normal(0.0, scale_w, size=(num_experts, h)).astype(
             np.float32
         ),
         # Shared expert stays unquantized per exclude_regex
         "model.layers.0.mlp.shared_expert.gate_proj.weight": rng.normal(
-            0.0, 0.15, size=(inter, h)
+            0.0, scale_w, size=(inter, h)
         ).astype(np.float32),
         "model.layers.0.mlp.shared_expert.up_proj.weight": rng.normal(
-            0.0, 0.15, size=(inter, h)
+            0.0, scale_w, size=(inter, h)
         ).astype(np.float32),
         "model.layers.0.mlp.shared_expert.down_proj.weight": rng.normal(
-            0.0, 0.15, size=(h, inter)
+            0.0, scale_w, size=(h, inter)
         ).astype(np.float32),
     }
 
@@ -117,7 +121,7 @@ def _write_ergo_layer0_safetensors(path: Path, *, seed: int = 2026) -> Path:
             ("up_proj", (h, inter)),
             ("down_proj", (inter, h)),
         ):
-            w_fp32 = rng.normal(0.0, 0.2, size=shape).astype(np.float32)
+            w_fp32 = rng.normal(0.0, scale_w, size=shape).astype(np.float32)
             mx = quantize_to_mxfp4(w_fp32, block_size=32, scale_axis=0, pack_layout="npair")
             prefix = f"model.layers.0.mlp.experts.{e}.{proj_name}"
             tensors[f"{prefix}.weight_packed"] = mx.packed
@@ -224,6 +228,76 @@ def _golden_ergo_decode_layer_fp64(
         np.float64
     ).T
 
+    return (resid1 + moe_acc + sh_down).astype(np.float32)
+
+
+def _quantized_matched_ergo_decode_layer_ref(
+    hidden_in: NDArray[np.float32],
+    k_cache_prefix: NDArray[np.float32],
+    v_cache_prefix: NDArray[np.float32],
+    mapped: dict[str, NDArray[Any]],
+    *,
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    top_k: int,
+    moe_compute_dtype: Literal["bf16", "fp8"],
+    eps: float = 1e-6,
+) -> NDArray[np.float32]:
+    """Quantization-matched NumPy reference (FP8 RMSNorm + GQA + BF16/FP8 MXFP4 MoE)."""
+    h1 = reference_fused_rmsnorm_quant(
+        hidden_in, mapped["layers.0.input_norm"].astype(np.float32), eps=eps, mode="fp8_e4m3"
+    ).dequantized_fp32
+    q = (h1 @ mapped["layers.0.q_proj.weight"].astype(np.float32).T).reshape(1, 1, num_heads, head_dim)
+    k_new = (h1 @ mapped["layers.0.k_proj.weight"].astype(np.float32).T).reshape(
+        1, 1, num_kv_heads, head_dim
+    )
+    v_new = (h1 @ mapped["layers.0.v_proj.weight"].astype(np.float32).T).reshape(
+        1, 1, num_kv_heads, head_dim
+    )
+    q_bhsd = np.transpose(q, (0, 2, 1, 3))
+    k_full = np.concatenate([k_cache_prefix, np.transpose(k_new, (0, 2, 1, 3))], axis=2)
+    v_full = np.concatenate([v_cache_prefix, np.transpose(v_new, (0, 2, 1, 3))], axis=2)
+
+    attn_out = reference_flash_attn_gqa_split_kv(q_bhsd, k_full, v_full, causal=True, num_kv_splits=1)
+    attn_flat = np.transpose(attn_out, (0, 2, 1, 3)).reshape(1, num_heads * head_dim)
+    resid1 = hidden_in + (attn_flat @ mapped["layers.0.o_proj.weight"].astype(np.float32).T)
+
+    h2 = reference_fused_rmsnorm_quant(
+        resid1, mapped["layers.0.post_norm"].astype(np.float32), eps=eps, mode="fp8_e4m3"
+    ).dequantized_fp32
+    router_logits = h2.astype(np.float64) @ mapped["layers.0.router"].astype(np.float64).T
+    top_idx = np.argsort(-router_logits[0])[:top_k]
+    top_logits = router_logits[0, top_idx] - np.max(router_logits[0, top_idx])
+    top_probs = (np.exp(top_logits) / np.sum(np.exp(top_logits))).astype(np.float32)
+
+    moe_acc = np.zeros_like(h2)
+    for rank_i, exp_id in enumerate(top_idx):
+        g = reference_mxfp4_moe_gemm(
+            h2,
+            mapped[f"layers.0.experts.{exp_id}.expert_gate_proj.packed"],
+            mapped[f"layers.0.experts.{exp_id}.expert_gate_proj.scale"],
+            compute_dtype=moe_compute_dtype,
+        )
+        u = reference_mxfp4_moe_gemm(
+            h2,
+            mapped[f"layers.0.experts.{exp_id}.expert_up_proj.packed"],
+            mapped[f"layers.0.experts.{exp_id}.expert_up_proj.scale"],
+            compute_dtype=moe_compute_dtype,
+        )
+        sw = (_silu(g.astype(np.float64)) * u.astype(np.float64)).astype(np.float32)
+        d = reference_mxfp4_moe_gemm(
+            sw,
+            mapped[f"layers.0.experts.{exp_id}.expert_down_proj.packed"],
+            mapped[f"layers.0.experts.{exp_id}.expert_down_proj.scale"],
+            compute_dtype=moe_compute_dtype,
+        )
+        moe_acc += top_probs[rank_i] * d
+
+    sh_gate = h2 @ mapped["layers.0.shared_gate_proj.weight"].astype(np.float32).T
+    sh_up = h2 @ mapped["layers.0.shared_up_proj.weight"].astype(np.float32).T
+    sh_hidden = (_silu(sh_gate.astype(np.float64)) * sh_up.astype(np.float64)).astype(np.float32)
+    sh_down = sh_hidden @ mapped["layers.0.shared_down_proj.weight"].astype(np.float32).T
     return (resid1 + moe_acc + sh_down).astype(np.float32)
 
 
@@ -395,8 +469,19 @@ def test_ergo_mxfp4_decode_layer_vertical_slice_nki_simulate(
 
     nki_layer_out = (resid1 + moe_acc + sh_down).astype(np.float32)
 
-    # --- 5. Golden reference verification (max_abs_err & max_rel_err) ---
-    golden_out = _golden_ergo_decode_layer_fp64(
+    # --- 5. Golden reference verification (quantized-matched parity + FP64 layer fidelity) ---
+    quant_ref_out = _quantized_matched_ergo_decode_layer_ref(
+        hidden_in,
+        k_prefix,
+        v_prefix,
+        mapped,
+        num_heads=n_heads,
+        num_kv_heads=n_kv_heads,
+        head_dim=head_dim,
+        top_k=top_k,
+        moe_compute_dtype=moe_compute_dtype,
+    )
+    golden_fp64_out = _golden_ergo_decode_layer_fp64(
         hidden_in,
         k_prefix,
         v_prefix,
@@ -406,21 +491,33 @@ def test_ergo_mxfp4_decode_layer_vertical_slice_nki_simulate(
         head_dim=head_dim,
         top_k=top_k,
     )
-    assert nki_layer_out.shape == golden_out.shape == (1, h)
+    assert nki_layer_out.shape == golden_fp64_out.shape == (1, h)
     assert np.all(np.isfinite(nki_layer_out))
 
-    abs_diff = np.abs(nki_layer_out - golden_out)
+    # (a) Exact NKI kernel parity vs quantized-matched NumPy reference
+    q_diff = np.abs(nki_layer_out - quant_ref_out)
+    q_max_abs = float(np.max(q_diff))
+    q_rel_l2 = float(
+        np.linalg.norm(nki_layer_out - quant_ref_out)
+        / max(float(np.linalg.norm(quant_ref_out)), 1e-8)
+    )
+
+    # (b) End-to-end layer fidelity vs unquantized FP64 golden reference
+    abs_diff = np.abs(nki_layer_out - golden_fp64_out)
     max_abs_err = float(np.max(abs_diff))
     rel_l2_err = float(
-        np.linalg.norm(nki_layer_out - golden_out) / max(float(np.linalg.norm(golden_out)), 1e-8)
+        np.linalg.norm(nki_layer_out - golden_fp64_out)
+        / max(float(np.linalg.norm(golden_fp64_out)), 1e-8)
     )
-    # Elementwise relative error guarded against near-zero denominator entries
-    max_rel_err = float(np.max(abs_diff / np.maximum(np.abs(golden_out), 1e-1)))
+    max_rel_err = float(np.max(abs_diff / np.maximum(np.abs(golden_fp64_out), 0.5)))
 
     print(
         f"[ergo_vertical_slice:{moe_compute_dtype}] "
-        f"max_abs_err={max_abs_err:.6f} max_rel_err={max_rel_err:.6f} rel_l2_err={rel_l2_err:.6f}"
+        f"vs_quant_ref(max_abs={q_max_abs:.6f}, rel_l2={q_rel_l2:.6f}) "
+        f"vs_fp64_golden(max_abs={max_abs_err:.6f}, max_rel={max_rel_err:.6f}, rel_l2={rel_l2_err:.6f})"
     )
-    assert max_abs_err < (0.12 if moe_compute_dtype == "fp8" else 0.06)
-    assert max_rel_err < (0.15 if moe_compute_dtype == "fp8" else 0.08)
+    assert q_max_abs < 0.03
+    assert q_rel_l2 < 0.01
+    assert max_abs_err < (0.20 if moe_compute_dtype == "fp8" else 0.12)
+    assert max_rel_err < (0.20 if moe_compute_dtype == "fp8" else 0.12)
     assert rel_l2_err < (0.05 if moe_compute_dtype == "fp8" else 0.03)

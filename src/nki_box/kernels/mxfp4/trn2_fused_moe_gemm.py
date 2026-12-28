@@ -24,6 +24,8 @@ PNC_SBUF_CAPACITY_BYTES = 28 * 1024 * 1024  # 28.0 MiB per Physical NeuronCore-v
 PNC_PSUM_CAPACITY_BYTES = 2 * 1024 * 1024  # 2.0 MiB per Physical NeuronCore-v3
 SBUF_PARTITIONS = 128
 GPSIMD_GATHER_CHUNK = 512
+# Max finite magnitude shared bit-identically by Trainium2 float8_e4m3 and OCP float8_e4m3fn.
+TRN2_FP8_E4M3_MAX = 240.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -310,11 +312,11 @@ def reference_mxfp4_moe_gemm(
         )
 
     if compute_dtype == "fp8":
-        # Per-tensor dynamic FP8 scaling to stay inside E4M3FN finite dynamic range (448.0)
+        # Per-tensor dynamic FP8 scaling into [-240.0, 240.0] (bit-exact across trn2 float8_e4m3 & e4m3fn)
         x_amax = float(np.max(np.abs(x_f32))) if x_f32.size else 0.0
         w_amax = float(np.max(np.abs(w_dequant))) if w_dequant.size else 0.0
-        x_scale = max(x_amax / 448.0, 1e-12)
-        w_scale = max(w_amax / 448.0, 1e-12)
+        x_scale = max(x_amax / TRN2_FP8_E4M3_MAX, 1e-12)
+        w_scale = max(w_amax / TRN2_FP8_E4M3_MAX, 1e-12)
         x_q = _round_fp8_e4m3fn((x_f32 / np.float32(x_scale)).astype(np.float32))
         w_q = _round_fp8_e4m3fn((w_dequant / np.float32(w_scale)).astype(np.float32))
         acc = (x_q.astype(np.float64) @ w_q.astype(np.float64)) * (x_scale * w_scale)
@@ -487,6 +489,8 @@ def _define_trn2_mxfp4_nki_kernel(
         lut_e8m0_hbm: Any,
         use_fp8_double_row: bool = False,
         use_scalar_alu_dequant: bool = False,
+        fp8_x_scale: float = 1.0,
+        fp8_w_scale: float = 1.0,
     ) -> Any:
         """3-engine overlapped MXFP4 GEMM on NeuronCore-v3 (DMA || Dequant || TensorE).
 
@@ -567,6 +571,9 @@ def _define_trn2_mxfp4_nki_kernel(
         x_cast_sb = nl.ndarray(x_tile_shape, dtype=compute_nl_dtype, buffer=nl.sbuf)
         w_lo_cast_sb = nl.ndarray(w_tile_shape, dtype=compute_nl_dtype, buffer=nl.sbuf)
         w_hi_cast_sb = nl.ndarray(w_tile_shape, dtype=compute_nl_dtype, buffer=nl.sbuf)
+        inv_x_scale = 1.0 / float(fp8_x_scale)
+        inv_w_scale = 1.0 / float(fp8_w_scale)
+        out_fp8_scale = float(fp8_x_scale) * float(fp8_w_scale)
 
         for n_idx in range(num_n_tiles):
             n_half_off = n_idx * n_half_tile
@@ -707,12 +714,27 @@ def _define_trn2_mxfp4_nki_kernel(
                 nisa.tensor_tensor(dst=w_hi_scaled, data1=w_hi_f32, data2=s_hi_f32, op=nl.multiply)
 
                 # Cast in SBUF via tensor_copy and accumulate directly into PSUM across K tiles
-                nisa.tensor_copy(dst=x_cast_sb, src=x_t_pp[cur])
-                nisa.tensor_copy(dst=w_lo_cast_sb, src=w_lo_scaled)
-                nisa.tensor_copy(dst=w_hi_cast_sb, src=w_hi_scaled)
-
                 accum_flag = k_idx > 0
                 if use_fp8_double_row:
+                    # Fuse dynamic FP8 scaling + float32 -> float8_e4m3 cast in one tensor_scalar op
+                    nisa.tensor_scalar(
+                        dst=x_cast_sb,
+                        data=x_t_pp[cur],
+                        op0=nl.multiply,
+                        operand0=inv_x_scale,
+                    )
+                    nisa.tensor_scalar(
+                        dst=w_lo_cast_sb,
+                        data=w_lo_scaled,
+                        op0=nl.multiply,
+                        operand0=inv_w_scale,
+                    )
+                    nisa.tensor_scalar(
+                        dst=w_hi_cast_sb,
+                        data=w_hi_scaled,
+                        op0=nl.multiply,
+                        operand0=inv_w_scale,
+                    )
                     nisa.nc_matmul(
                         dst=acc_lo_psum,
                         stationary=x_cast_sb,
@@ -728,6 +750,9 @@ def _define_trn2_mxfp4_nki_kernel(
                         accumulate=accum_flag,
                     )
                 else:
+                    nisa.tensor_copy(dst=x_cast_sb, src=x_t_pp[cur])
+                    nisa.tensor_copy(dst=w_lo_cast_sb, src=w_lo_scaled)
+                    nisa.tensor_copy(dst=w_hi_cast_sb, src=w_hi_scaled)
                     nisa.nc_matmul(
                         dst=acc_lo_psum,
                         stationary=x_cast_sb,
@@ -743,8 +768,22 @@ def _define_trn2_mxfp4_nki_kernel(
 
             acc_lo_sb = nl.ndarray((m_dim, n_half_tile), dtype=nl.float32, buffer=nl.sbuf)
             acc_hi_sb = nl.ndarray((m_dim, n_half_tile), dtype=nl.float32, buffer=nl.sbuf)
-            nisa.tensor_copy(dst=acc_lo_sb, src=acc_lo_psum)
-            nisa.tensor_copy(dst=acc_hi_sb, src=acc_hi_psum)
+            if use_fp8_double_row:
+                nisa.tensor_scalar(
+                    dst=acc_lo_sb,
+                    data=acc_lo_psum,
+                    op0=nl.multiply,
+                    operand0=out_fp8_scale,
+                )
+                nisa.tensor_scalar(
+                    dst=acc_hi_sb,
+                    data=acc_hi_psum,
+                    op0=nl.multiply,
+                    operand0=out_fp8_scale,
+                )
+            else:
+                nisa.tensor_copy(dst=acc_lo_sb, src=acc_lo_psum)
+                nisa.tensor_copy(dst=acc_hi_sb, src=acc_hi_psum)
 
             nisa.dma_copy(
                 dst=out_hbm[0:m_dim, n_half_off : n_half_off + n_half_tile],
@@ -808,6 +847,26 @@ def simulate_trn2_mxfp4_gemm(
     lut_hi_rep = np.broadcast_to(tables.lut_hi[None, :], (SBUF_PARTITIONS, 256)).copy()
     lut_e8m0_rep = np.broadcast_to(tables.lut_e8m0[None, :], (SBUF_PARTITIONS, 256)).copy()
 
+    fp8_x_scale = 1.0
+    fp8_w_scale = 1.0
+    if compute_dtype == "fp8":
+        x_amax = float(np.max(np.abs(x_t_f32))) if x_t_f32.size else 0.0
+        w_deq = np.asarray(
+            dequantize_mxfp4(
+                w_packed,
+                w_scales,
+                block_size=block_size,
+                scale_axis=0,
+                pack_layout="npair",
+                lut_tables=tables,
+                out_dtype="fp32",
+            ),
+            dtype=np.float32,
+        )
+        w_amax = float(np.max(np.abs(w_deq))) if w_deq.size else 0.0
+        fp8_x_scale = max(x_amax / TRN2_FP8_E4M3_MAX, 1e-12)
+        fp8_w_scale = max(w_amax / TRN2_FP8_E4M3_MAX, 1e-12)
+
     sim_fn = nki.simulate(kernel)
     out = sim_fn(
         x_t_f32,
@@ -819,5 +878,7 @@ def simulate_trn2_mxfp4_gemm(
         lut_e8m0_rep,
         use_fp8_double_row=(compute_dtype == "fp8"),
         use_scalar_alu_dequant=(dequant_mode == DequantMode.SCALAR_ALU_U32),
+        fp8_x_scale=fp8_x_scale,
+        fp8_w_scale=fp8_w_scale,
     )
     return np.asarray(out, dtype=np.float32)
