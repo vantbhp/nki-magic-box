@@ -179,7 +179,6 @@ def _define_nki_comm_p2p_kernel() -> Any:
 
     nki = importlib.import_module("nki")
     ncc = importlib.import_module("nki.collectives")
-    nisa = importlib.import_module("nki.isa")
     nl = importlib.import_module("nki.language")
 
     def _nki_comm_p2p_send_recv_kernel(
@@ -187,19 +186,13 @@ def _define_nki_comm_p2p_kernel() -> Any:
         source_target_pairs: list[tuple[int, int]],
     ) -> Any:
         """1-hop inter-stage mailbox exchange via `ncc.collective_permute` on NeuronLink-v3."""
-        src_priv = nl.ndarray(
-            send_mailbox_hbm.shape,
-            dtype=send_mailbox_hbm.dtype,
-            buffer=nl.private_hbm,
-        )
         recv_mailbox_hbm = nl.ndarray(
             send_mailbox_hbm.shape,
             dtype=send_mailbox_hbm.dtype,
             buffer=nl.shared_hbm,
         )
-        nisa.dma_copy(dst=src_priv, src=send_mailbox_hbm)
         ncc.collective_permute(
-            srcs=[src_priv],
+            srcs=[send_mailbox_hbm],
             dsts=[recv_mailbox_hbm],
             source_target_pairs=source_target_pairs,
         )

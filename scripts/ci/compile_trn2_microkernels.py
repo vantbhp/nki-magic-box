@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib
 import importlib.util
 import json
 import os
@@ -255,6 +256,11 @@ def main(argv: list[str] | None = None) -> int:
             artifacts.append(record)
             if record["status"] != "compiled":
                 failures += 1
+                print(
+                    f"[compile_trn2_microkernels] FAILED {spec['kernel_id']}[{alloc}] "
+                    f"rc={record['returncode']}:\n{record.get('error_tail', '')}",
+                    file=sys.stderr,
+                )
 
     manifest = {
         "schema_version": "1.0",
@@ -275,6 +281,21 @@ def main(argv: list[str] | None = None) -> int:
         f"[compile_trn2_microkernels] compiler='{compiler_version}' "
         f"compiled={len(artifacts) - failures}/{len(artifacts)} manifest={manifest_path}"
     )
+    if failures > 0:
+        help_proc = subprocess.run(
+            [compiler_bin, "compile", "--help"],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        print("[diagnostic] neuronx-cc compile --help:\n" + (help_proc.stdout or help_proc.stderr)[:3000], file=sys.stderr)
+        try:
+            nki_mod = importlib.import_module("nki")
+            nkc_mod = importlib.import_module("nki.compiler")
+            print(f"[diagnostic] dir(nki)={sorted(dir(nki_mod))}", file=sys.stderr)
+            print(f"[diagnostic] dir(nki.compiler)={sorted(dir(nkc_mod))}", file=sys.stderr)
+        except Exception as diag_exc:
+            print(f"[diagnostic] nki inspect error: {diag_exc}", file=sys.stderr)
     return 0 if failures == 0 else 1
 
 
