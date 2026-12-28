@@ -86,17 +86,20 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def build_xla_hlo_text(kernel_id: str, m: int, k: int, n: int) -> str:
-    """Generate a valid XLA HLO text module for bounded trn2 matmul + elementwise tile."""
+def build_stablehlo_mlir(kernel_id: str, m: int, k: int, n: int) -> str:
+    """Generate a valid StableHLO MLIR text module for bounded trn2 matmul + elementwise tile."""
     return (
-        f"HloModule {kernel_id}\n\n"
-        f"ENTRY main {{\n"
-        f"  lhs = bf16[{m},{k}] parameter(0)\n"
-        f"  rhs = bf16[{k},{n}] parameter(1)\n"
-        f"  bias = bf16[{m},{n}] parameter(2)\n"
-        f"  dot = bf16[{m},{n}] dot(lhs, rhs), "
-        f"lhs_contracting_dims={{1}}, rhs_contracting_dims={{0}}\n"
-        f"  ROOT out = bf16[{m},{n}] add(dot, bias)\n"
+        f"module @{kernel_id} {{\n"
+        f"  func.func public @main(\n"
+        f"    %arg0: tensor<{m}x{k}xbf16>,\n"
+        f"    %arg1: tensor<{k}x{n}xbf16>,\n"
+        f"    %arg2: tensor<{m}x{n}xbf16>\n"
+        f"  ) -> tensor<{m}x{n}xbf16> {{\n"
+        f"    %0 = stablehlo.dot_general %arg0, %arg1, contracting_dims = [1] x [0] : "
+        f"(tensor<{m}x{k}xbf16>, tensor<{k}x{n}xbf16>) -> tensor<{m}x{n}xbf16>\n"
+        f"    %1 = stablehlo.add %0, %arg2 : tensor<{m}x{n}xbf16>\n"
+        f"    func.return %1 : tensor<{m}x{n}xbf16>\n"
+        f"  }}\n"
         f"}}\n"
     )
 
@@ -128,17 +131,17 @@ def compile_single_kernel(
     m = int(kernel_spec["m"])
     k = int(kernel_spec["k"])
     n = int(kernel_spec["n"])
-    hlo_path = output_dir / f"{kernel_id}_{target}_lnc{lnc}_{allocator}.hlo"
+    mlir_path = output_dir / f"{kernel_id}_{target}_lnc{lnc}_{allocator}.mlir"
     neff_path = output_dir / f"{kernel_id}_{target}_lnc{lnc}_{allocator}.neff"
     log_path = output_dir / f"{kernel_id}_{target}_lnc{lnc}_{allocator}.compile.log"
 
-    hlo_path.write_text(build_xla_hlo_text(kernel_id, m, k, n), encoding="utf-8")
+    mlir_path.write_text(build_stablehlo_mlir(kernel_id, m, k, n), encoding="utf-8")
     nki_probe_note = probe_nki_compile_config(allocator)
 
     cmd = [
         compiler_bin,
         "compile",
-        str(hlo_path),
+        str(mlir_path),
         "--framework",
         "XLA",
         "--target",
@@ -146,13 +149,11 @@ def compile_single_kernel(
         "--lnc",
         str(lnc),
         "--auto-cast=none",
+        "--optlevel",
+        "2" if allocator == "linear" else "1",
         "--output",
         str(neff_path),
     ]
-    if allocator == "linear":
-        cmd.append("-O2")
-    else:
-        cmd.append("-O1")
 
     env = os.environ.copy()
     env["NEURON_PLATFORM_TARGET_OVERRIDE"] = target

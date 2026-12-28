@@ -8,10 +8,21 @@ import argparse
 import hashlib
 import json
 import sys
+import tarfile
 from pathlib import Path
 from typing import Any
 
-VALID_NEFF_MAGICS = (b"\x7fELF", b"NEFF", b"PK\x03\x04", b"\x1f\x8b")
+VALID_NEFF_MAGICS = (b"\x7fELF", b"NEFF", b"PK\x03\x04", b"\x1f\x8b", b"\x28\xb5\x2f\xfd")
+
+
+def is_valid_neff_binary(neff_path: Path) -> bool:
+    header = neff_path.read_bytes()[:4]
+    if any(header.startswith(magic) for magic in VALID_NEFF_MAGICS):
+        return True
+    try:
+        return tarfile.is_tarfile(neff_path)
+    except OSError:
+        return False
 
 
 def sha256_file(path: Path) -> str:
@@ -65,10 +76,10 @@ def verify_manifest(
             errors.append(f"{kernel_id}[{allocator}]: empty 0-byte .neff artifact")
             continue
 
-        header = neff_path.read_bytes()[:4]
-        if not any(header.startswith(magic) for magic in VALID_NEFF_MAGICS):
+        if not is_valid_neff_binary(neff_path):
+            header = neff_path.read_bytes()[:8]
             errors.append(
-                f"{kernel_id}[{allocator}]: unrecognized .neff magic bytes {header!r}"
+                f"{kernel_id}[{allocator}]: unrecognized .neff magic/archive header {header!r}"
             )
 
         expected_sha = str(entry.get("sha256", ""))
