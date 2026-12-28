@@ -1,6 +1,6 @@
 # Experimental Tracks & Roadmap
 
-This document tracks scaffolds, extended model configs, runtime simulation boundaries, and future hardware/training tracks that are **not** claimed as production-verified in `v0.1.0-gate1`.
+This document tracks scaffolds, extended model configs, runtime simulation boundaries, and future hardware/training tracks that are **not** claimed as production-verified in `v0.1.1-gate1`.
 
 > **Current Repository Scope:** `nki-magic-box` is currently an **Inference & Serving** stack only. It contains **zero NKI backward kernels** and **no training loop**. Any fine-tuning / QLoRA work is tracked as an independent future milestone below.
 

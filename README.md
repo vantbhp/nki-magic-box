@@ -3,7 +3,7 @@
 [![Gate 1 CI](https://github.com/vantbhp/nki-magic-box/actions/workflows/gate1-ci.yml/badge.svg)](https://github.com/vantbhp/nki-magic-box/actions/workflows/gate1-ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](pyproject.toml)
-[![Stage: v0.1.0-gate1](https://img.shields.io/badge/Stage-v0.1.0--gate1-B45309.svg)](https://github.com/vantbhp/nki-magic-box/releases/tag/v0.1.0-gate1)
+[![Stage: v0.1.1-gate1](https://img.shields.io/badge/Stage-v0.1.1--gate1-B45309.svg)](https://github.com/vantbhp/nki-magic-box/releases/tag/v0.1.1-gate1)
 
 Clean-room Apache-2.0 (`0` `vllm-neuron` dependency) **inference and serving** toolkit targeting AWS Trainium2 (`trn2.48xlarge`): pre-silicon 4×4 2D Torus topology planner, `@nki.jit` NKI `0.8.1` forward kernels, `.safetensors` archetype weight mapper, and control-plane/runtime scaffolds.
 

@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "nki-magic-box"
-version = "0.1.0"
+version = "0.1.1"
 description = "Universal Adaptive Inference Engine & NKI Kernel Stack for AWS Trainium (trn1/trn2/trn3)"
 readme = "README.md"
 license = { file = "LICENSE" }
