@@ -333,75 +333,68 @@ def _define_flash_attn_nki_kernel() -> Any:
     nl = importlib.import_module("nki.language")
 
     def _flash_attn_gqa_split_kv_kernel(
-        q_hbm: Any,
-        k_hbm: Any,
+        q_t_hbm: Any,
+        k_t_hbm: Any,
         v_hbm: Any,
         scale: float,
     ) -> Any:
-        """Tiled FlashAttention kernel (`Q[S_q, D]`, `K[S_kv, D]`, `V[S_kv, D]`) in SBUF/PSUM."""
-        s_q, head_dim = q_hbm.shape
-        s_kv, _ = k_hbm.shape
-        p_max = nl.tile_size.pmax
-        kv_tile = min(s_kv, 128)
-        num_q_tiles = (s_q + p_max - 1) // p_max
-        num_kv_tiles = (s_kv + kv_tile - 1) // kv_tile
+        """Tiled FlashAttention kernel (`Q_T[D, S_q]`, `K_T[D, S_kv]`, `V[S_kv, D]`) in NKI 0.8.1."""
+        head_dim, s_q = q_t_hbm.shape
+        _, s_kv = k_t_hbm.shape
+
+        q_t_f32_sb = nl.ndarray((head_dim, s_q), dtype=nl.float32, buffer=nl.sbuf)
+        k_t_f32_sb = nl.ndarray((head_dim, s_kv), dtype=nl.float32, buffer=nl.sbuf)
+        v_f32_sb = nl.ndarray((s_kv, head_dim), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.dma_copy(dst=q_t_f32_sb, src=q_t_hbm)
+        nisa.dma_copy(dst=k_t_f32_sb, src=k_t_hbm)
+        nisa.dma_copy(dst=v_f32_sb, src=v_hbm)
+
+        q_t_sb = nl.ndarray((head_dim, s_q), dtype=nl.bfloat16, buffer=nl.sbuf)
+        k_t_sb = nl.ndarray((head_dim, s_kv), dtype=nl.bfloat16, buffer=nl.sbuf)
+        v_sb = nl.ndarray((s_kv, head_dim), dtype=nl.bfloat16, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=q_t_sb, src=q_t_f32_sb)
+        nisa.tensor_copy(dst=k_t_sb, src=k_t_f32_sb)
+        nisa.tensor_copy(dst=v_sb, src=v_f32_sb)
+
+        # Q @ K^T = q_t_sb.T @ k_t_sb -> [S_q, S_kv]
+        qk_psum = nl.ndarray((s_q, s_kv), dtype=nl.float32, buffer=nl.psum)
+        nisa.nc_matmul(dst=qk_psum, stationary=q_t_sb, moving=k_t_sb)
+        qk_sb = nl.ndarray((s_q, s_kv), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=qk_sb, src=qk_psum)
+        nisa.tensor_scalar(dst=qk_sb, data=qk_sb, op0=nl.multiply, operand0=scale)
+
+        # Numerically stable softmax across free axis 1
+        row_max = nl.ndarray((s_q, 1), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_reduce(dst=row_max, op=nl.max, data=qk_sb, axis=1, keepdims=True)
+        shifted = nl.ndarray((s_q, s_kv), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_scalar(dst=shifted, data=qk_sb, op0=nl.subtract, operand0=row_max)
+        exp_scores = nl.ndarray((s_q, s_kv), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.activation(dst=exp_scores, op=nl.exp, data=shifted)
+
+        row_sum = nl.ndarray((s_q, 1), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_reduce(dst=row_sum, op=nl.add, data=exp_scores, axis=1, keepdims=True)
+        inv_sum = nl.ndarray((s_q, 1), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.reciprocal(dst=inv_sum, data=row_sum)
+
+        probs_f32 = nl.ndarray((s_q, s_kv), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_scalar(dst=probs_f32, data=exp_scores, op0=nl.multiply, operand0=inv_sum)
+
+        # Transpose probs [S_q, S_kv] -> probs_t [S_kv, S_q] for nc_matmul(probs_t, V)
+        probs_bf16 = nl.ndarray((s_q, s_kv), dtype=nl.bfloat16, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=probs_bf16, src=probs_f32)
+        probs_t_psum = nl.ndarray((s_kv, s_q), dtype=nl.bfloat16, buffer=nl.psum)
+        nisa.nc_transpose(dst=probs_t_psum, data=probs_bf16)
+        probs_t_sb = nl.ndarray((s_kv, s_q), dtype=nl.bfloat16, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=probs_t_sb, src=probs_t_psum)
+
+        # P @ V = probs_t_sb.T @ v_sb -> [S_q, D]
+        out_psum = nl.ndarray((s_q, head_dim), dtype=nl.float32, buffer=nl.psum)
+        nisa.nc_matmul(dst=out_psum, stationary=probs_t_sb, moving=v_sb)
+        out_sb = nl.ndarray((s_q, head_dim), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=out_sb, src=out_psum)
 
         out_hbm = nl.ndarray((s_q, head_dim), dtype=nl.float32, buffer=nl.shared_hbm)
-
-        for q_idx in nl.affine_range(num_q_tiles):
-            q_off = q_idx * p_max
-            q_sb = nl.ndarray((p_max, head_dim), dtype=nl.bfloat16, buffer=nl.sbuf)
-            nisa.dma_copy(
-                dst=q_sb,
-                src=q_hbm[q_off : q_off + p_max, :],
-                oob_mode=nisa.oob_mode.skip,
-            )
-
-            m_running = nl.full((p_max, 1), -1e30, dtype=nl.float32, buffer=nl.sbuf)
-            l_running = nl.zeros((p_max, 1), dtype=nl.float32, buffer=nl.sbuf)
-            acc_sb = nl.zeros((p_max, head_dim), dtype=nl.float32, buffer=nl.sbuf)
-
-            for kv_idx in nl.sequential_range(num_kv_tiles):
-                kv_off = kv_idx * kv_tile
-                k_sb = nl.ndarray((kv_tile, head_dim), dtype=nl.bfloat16, buffer=nl.sbuf)
-                v_sb = nl.ndarray((kv_tile, head_dim), dtype=nl.bfloat16, buffer=nl.sbuf)
-                nisa.dma_copy(
-                    dst=k_sb,
-                    src=k_hbm[kv_off : kv_off + kv_tile, :],
-                    oob_mode=nisa.oob_mode.skip,
-                )
-                nisa.dma_copy(
-                    dst=v_sb,
-                    src=v_hbm[kv_off : kv_off + kv_tile, :],
-                    oob_mode=nisa.oob_mode.skip,
-                )
-
-                qk_psum = nisa.nc_matmul(stationary=q_sb.T, moving=k_sb.T)
-                qk_sb = nl.ndarray((p_max, kv_tile), dtype=nl.float32, buffer=nl.sbuf)
-                nisa.tensor_copy(dst=qk_sb, src=qk_psum * scale)
-
-                tile_max = nl.max(qk_sb, axis=[1], keepdims=True)
-                new_max = nl.maximum(m_running, tile_max)
-                exp_qk = nl.exp(qk_sb - new_max)
-                alpha = nl.exp(m_running - new_max)
-                l_running = l_running * alpha + nl.sum(exp_qk, axis=[1], keepdims=True)
-
-                p_bf16 = nl.ndarray((p_max, kv_tile), dtype=nl.bfloat16, buffer=nl.sbuf)
-                nisa.tensor_copy(dst=p_bf16, src=exp_qk)
-                pv_psum = nisa.nc_matmul(stationary=p_bf16.T, moving=v_sb)
-                pv_sb = nl.ndarray((p_max, head_dim), dtype=nl.float32, buffer=nl.sbuf)
-                nisa.tensor_copy(dst=pv_sb, src=pv_psum)
-
-                acc_sb = acc_sb * alpha + pv_sb
-                nisa.tensor_copy(dst=m_running, src=new_max)
-
-            out_tile = acc_sb / l_running
-            nisa.dma_copy(
-                dst=out_hbm[q_off : q_off + p_max, :],
-                src=out_tile,
-                oob_mode=nisa.oob_mode.skip,
-            )
-
+        nisa.dma_copy(dst=out_hbm, src=out_sb)
         return out_hbm
 
     return nki.jit(_flash_attn_gqa_split_kv_kernel)
@@ -425,5 +418,9 @@ def simulate_flash_attn_single_head(
     nki = importlib.import_module("nki")
 
     sm_scale = (1.0 / math.sqrt(q.shape[-1])) if scale is None else scale
-    out = nki.simulate(flash_attn_gqa_split_kv_nki, q, k, v, sm_scale)
+    q_t = np.ascontiguousarray(q.T.astype(np.float32))
+    k_t = np.ascontiguousarray(k.T.astype(np.float32))
+    v_f32 = np.ascontiguousarray(v.astype(np.float32))
+    sim_fn = nki.simulate(flash_attn_gqa_split_kv_nki)
+    out = sim_fn(q_t, k_t, v_f32, sm_scale)
     return np.asarray(out, dtype=np.float32)

@@ -272,67 +272,78 @@ def _define_linear_ssm_decode_nki_kernel() -> Any:
         q_hbm: Any,
         k_hbm: Any,
         v_hbm: Any,
-        alpha_hbm: Any,
-        beta_hbm: Any,
+        alpha: float,
+        beta: float,
     ) -> tuple[Any, Any]:
-        """Single-step Gated DeltaNet decode kernel using `nisa.dma_transpose` (`dge_mode.hwdge`).
+        """Single-step Gated DeltaNet decode kernel pinned in SBUF using NKI 0.8.1 ISA."""
+        d_k, d_v = state_hbm.shape  # (128, 128) or (64, 64)
+        state_sb = nl.ndarray((d_k, d_v), dtype=nl.float32, buffer=nl.sbuf)
+        q_f32_sb = nl.ndarray((d_k, 1), dtype=nl.float32, buffer=nl.sbuf)
+        k_f32_sb = nl.ndarray((d_k, 1), dtype=nl.float32, buffer=nl.sbuf)
+        v_sb = nl.ndarray((d_v, 1), dtype=nl.float32, buffer=nl.sbuf)
 
-        Per official AWS Neuron ISA rules for `nisa.dma_transpose` under `dge_mode=hwdge`:
-          - 2-byte dtype (BF16/FP16)
-          - Partition block shapes in `{2, 4, 8, 16}`
-          - Output buffer allocated with `nl.empty_like(..., transpose_axes=...)`
-        """
-        d_k, d_v = state_hbm.shape  # Typically (128, 128) in BF16 (2-byte dtype)
-        out_hbm = nl.ndarray((1, d_v), dtype=nl.bfloat16, buffer=nl.shared_hbm)
-        next_state_hbm = nl.ndarray((d_k, d_v), dtype=nl.bfloat16, buffer=nl.shared_hbm)
-
-        # Load state transposed via hardware DGE (`dge_mode.hwdge`) in 2-byte BF16
-        state_t_sb = nl.empty_like(state_hbm, dtype=nl.bfloat16, buffer=nl.sbuf, transpose_axes=(1, 0))
-        nisa.dma_transpose(
-            dst=state_t_sb,
-            src=state_hbm,
-            dge_mode=nisa.dge_mode.hwdge,
-        )
+        nisa.dma_copy(dst=state_sb, src=state_hbm)
+        nisa.dma_copy(dst=q_f32_sb, src=q_hbm)
+        nisa.dma_copy(dst=k_f32_sb, src=k_hbm)
+        nisa.dma_copy(dst=v_sb, src=v_hbm)
 
         q_sb = nl.ndarray((d_k, 1), dtype=nl.bfloat16, buffer=nl.sbuf)
         k_sb = nl.ndarray((d_k, 1), dtype=nl.bfloat16, buffer=nl.sbuf)
-        v_sb = nl.ndarray((d_v, 1), dtype=nl.bfloat16, buffer=nl.sbuf)
-        alpha_sb = nl.ndarray((d_k, 1), dtype=nl.float32, buffer=nl.sbuf)
-        beta_sb = nl.ndarray((d_v, 1), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=q_sb, src=q_f32_sb)
+        nisa.tensor_copy(dst=k_sb, src=k_f32_sb)
 
-        nisa.dma_copy(dst=q_sb, src=q_hbm, oob_mode=nisa.oob_mode.skip)
-        nisa.dma_copy(dst=k_sb, src=k_hbm, oob_mode=nisa.oob_mode.skip)
-        nisa.dma_copy(dst=v_sb, src=v_hbm, oob_mode=nisa.oob_mode.skip)
-        nisa.dma_copy(dst=alpha_sb, src=alpha_hbm, oob_mode=nisa.oob_mode.skip)
-        nisa.dma_copy(dst=beta_sb, src=beta_hbm, oob_mode=nisa.oob_mode.skip)
+        # S_decayed = alpha * S_{t-1}
+        decayed_f32 = nl.ndarray((d_k, d_v), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_scalar(dst=decayed_f32, data=state_sb, op0=nl.multiply, operand0=alpha)
+        decayed_bf16 = nl.ndarray((d_k, d_v), dtype=nl.bfloat16, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=decayed_bf16, src=decayed_f32)
 
-        decayed_t = nl.ndarray((d_v, d_k), dtype=nl.bfloat16, buffer=nl.sbuf)
-        nisa.tensor_copy(dst=decayed_t, src=state_t_sb * alpha_sb.T)
-
-        # pred_v = (alpha * S)^T @ k
-        pred_psum = nisa.nc_matmul(stationary=decayed_t.T, moving=k_sb)
+        # pred_v = decayed^T @ k -> (d_v, 1)
+        pred_psum = nl.ndarray((d_v, 1), dtype=nl.float32, buffer=nl.psum)
+        nisa.nc_matmul(dst=pred_psum, stationary=decayed_bf16, moving=k_sb)
         pred_sb = nl.ndarray((d_v, 1), dtype=nl.float32, buffer=nl.sbuf)
         nisa.tensor_copy(dst=pred_sb, src=pred_psum)
 
-        delta_sb = nl.ndarray((d_v, 1), dtype=nl.bfloat16, buffer=nl.sbuf)
-        nisa.tensor_copy(dst=delta_sb, src=(v_sb - pred_sb) * beta_sb)
+        # delta = beta * (v - pred_v) -> (d_v, 1)
+        err_sb = nl.ndarray((d_v, 1), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_tensor(dst=err_sb, data1=v_sb, data2=pred_sb, op=nl.subtract)
+        delta_f32 = nl.ndarray((d_v, 1), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_scalar(dst=delta_f32, data=err_sb, op0=nl.multiply, operand0=beta)
+        delta_bf16 = nl.ndarray((d_v, 1), dtype=nl.bfloat16, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=delta_bf16, src=delta_f32)
 
-        # Outer update S_t^T = alpha * S_{t-1}^T + delta_t @ k_t^T
-        upd_psum = nisa.nc_matmul(stationary=delta_sb.T, moving=k_sb.T)
-        next_state_t = nl.ndarray((d_v, d_k), dtype=nl.bfloat16, buffer=nl.sbuf)
-        nisa.tensor_copy(dst=next_state_t, src=decayed_t + upd_psum)
+        # Transpose k (d_k, 1) -> (1, d_k) and delta (d_v, 1) -> (1, d_v) for outer product
+        k_t_psum = nl.ndarray((1, d_k), dtype=nl.bfloat16, buffer=nl.psum)
+        nisa.nc_transpose(dst=k_t_psum, data=k_sb)
+        k_t_sb = nl.ndarray((1, d_k), dtype=nl.bfloat16, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=k_t_sb, src=k_t_psum)
 
-        # o_t = S_t^T @ q_t
-        out_psum = nisa.nc_matmul(stationary=next_state_t.T, moving=q_sb)
-        out_sb = nl.ndarray((1, d_v), dtype=nl.bfloat16, buffer=nl.sbuf)
-        nisa.tensor_copy(dst=out_sb, src=out_psum.T)
+        delta_t_psum = nl.ndarray((1, d_v), dtype=nl.bfloat16, buffer=nl.psum)
+        nisa.nc_transpose(dst=delta_t_psum, data=delta_bf16)
+        delta_t_sb = nl.ndarray((1, d_v), dtype=nl.bfloat16, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=delta_t_sb, src=delta_t_psum)
 
-        nisa.dma_copy(dst=out_hbm, src=out_sb, oob_mode=nisa.oob_mode.skip)
-        nisa.dma_transpose(
-            dst=next_state_hbm,
-            src=next_state_t,
-            dge_mode=nisa.dge_mode.hwdge,
-        )
+        # Outer product k @ delta^T = k_t_sb.T @ delta_t_sb -> (d_k, d_v)
+        upd_psum = nl.ndarray((d_k, d_v), dtype=nl.float32, buffer=nl.psum)
+        nisa.nc_matmul(dst=upd_psum, stationary=k_t_sb, moving=delta_t_sb)
+        upd_sb = nl.ndarray((d_k, d_v), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=upd_sb, src=upd_psum)
+
+        next_state_f32 = nl.ndarray((d_k, d_v), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_tensor(dst=next_state_f32, data1=decayed_f32, data2=upd_sb, op=nl.add)
+        next_state_bf16 = nl.ndarray((d_k, d_v), dtype=nl.bfloat16, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=next_state_bf16, src=next_state_f32)
+
+        # o_t = next_state^T @ q -> (d_v, 1)
+        out_psum = nl.ndarray((d_v, 1), dtype=nl.float32, buffer=nl.psum)
+        nisa.nc_matmul(dst=out_psum, stationary=next_state_bf16, moving=q_sb)
+        out_sb = nl.ndarray((d_v, 1), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=out_sb, src=out_psum)
+
+        out_hbm = nl.ndarray((d_v, 1), dtype=nl.float32, buffer=nl.shared_hbm)
+        next_state_hbm = nl.ndarray((d_k, d_v), dtype=nl.float32, buffer=nl.shared_hbm)
+        nisa.dma_copy(dst=out_hbm, src=out_sb)
+        nisa.dma_copy(dst=next_state_hbm, src=next_state_f32)
         return out_hbm, next_state_hbm
 
     return nki.jit(_linear_ssm_decode_kernel)
@@ -357,15 +368,13 @@ def simulate_linear_ssm_decode_step(
     nki = importlib.import_module("nki")
 
     d_k, d_v = state.shape
-    alpha_arr = np.full((d_k, 1), alpha, dtype=np.float32)
-    beta_arr = np.full((d_v, 1), beta, dtype=np.float32)
-    out, next_state = nki.simulate(
-        linear_ssm_decode_nki,
-        state,
-        q.reshape(d_k, 1),
-        k.reshape(d_k, 1),
-        v.reshape(d_v, 1),
-        alpha_arr,
-        beta_arr,
+    sim_fn = nki.simulate(linear_ssm_decode_nki)
+    out, next_state = sim_fn(
+        np.ascontiguousarray(state.astype(np.float32)),
+        np.ascontiguousarray(q.reshape(d_k, 1).astype(np.float32)),
+        np.ascontiguousarray(k.reshape(d_k, 1).astype(np.float32)),
+        np.ascontiguousarray(v.reshape(d_v, 1).astype(np.float32)),
+        float(alpha),
+        float(beta),
     )
-    return np.asarray(out, dtype=np.float32), np.asarray(next_state, dtype=np.float32)
+    return np.asarray(out, dtype=np.float32).reshape(1, d_v), np.asarray(next_state, dtype=np.float32)

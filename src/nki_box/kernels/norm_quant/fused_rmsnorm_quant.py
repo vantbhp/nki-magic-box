@@ -163,50 +163,78 @@ def _define_fused_rmsnorm_quant_nki_kernel() -> Any:
 
     def _fused_rmsnorm_quant_kernel(
         x_hbm: Any,
-        weight_hbm: Any,
+        weight_rep_hbm: Any,
         eps: float = 1e-6,
     ) -> tuple[Any, Any]:
-        """Fused RMSNorm + per-row dynamic FP8 quantization completely inside SBUF."""
+        """Fused RMSNorm + per-row dynamic FP8 quantization completely inside SBUF (NKI 0.8.1)."""
         num_rows, hidden = x_hbm.shape
-        p_max = nl.tile_size.pmax
-        num_tiles = (num_rows + p_max - 1) // p_max
+        p_max = min(num_rows, 128)
+        num_tiles = num_rows // p_max
 
-        q_out_hbm = nl.ndarray((num_rows, hidden), dtype=nl.float8_e4m3, buffer=nl.shared_hbm)
+        q_out_hbm = nl.ndarray((num_rows, hidden), dtype=nl.float32, buffer=nl.shared_hbm)
         scale_out_hbm = nl.ndarray((num_rows, 1), dtype=nl.float32, buffer=nl.shared_hbm)
 
-        w_sb = nl.ndarray((1, hidden), dtype=nl.float32, buffer=nl.sbuf)
-        nisa.dma_copy(dst=w_sb, src=weight_hbm, oob_mode=nisa.oob_mode.skip)
+        w_sb = nl.ndarray((p_max, hidden), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.dma_copy(dst=w_sb, src=weight_rep_hbm[0:p_max, 0:hidden])
 
-        for tile_idx in nl.affine_range(num_tiles):
+        inv_hidden = 1.0 / float(hidden)
+        inv_fp8_max = 1.0 / float(FP8_E4M3FN_MAX)
+
+        for tile_idx in range(num_tiles):
             row_off = tile_idx * p_max
             x_sb = nl.ndarray((p_max, hidden), dtype=nl.float32, buffer=nl.sbuf)
-            nisa.dma_copy(
-                dst=x_sb,
-                src=x_hbm[row_off : row_off + p_max, :],
-                oob_mode=nisa.oob_mode.skip,
+            nisa.dma_copy(dst=x_sb, src=x_hbm[row_off : row_off + p_max, 0:hidden])
+
+            x_sq = nl.ndarray((p_max, hidden), dtype=nl.float32, buffer=nl.sbuf)
+            nisa.tensor_tensor(dst=x_sq, data1=x_sb, data2=x_sb, op=nl.multiply)
+
+            sq_sum = nl.ndarray((p_max, 1), dtype=nl.float32, buffer=nl.sbuf)
+            nisa.tensor_reduce(dst=sq_sum, op=nl.add, data=x_sq, axis=1, keepdims=True)
+            sq_mean_eps = nl.ndarray((p_max, 1), dtype=nl.float32, buffer=nl.sbuf)
+            nisa.tensor_scalar(
+                dst=sq_mean_eps,
+                data=sq_sum,
+                op0=nl.multiply,
+                operand0=inv_hidden,
+                op1=nl.add,
+                operand1=eps,
             )
 
-            sq_mean = nl.sum(x_sb * x_sb, axis=[1], keepdims=True) / float(hidden)
-            inv_rms = nl.rsqrt(sq_mean + eps)
-            norm_sb = x_sb * inv_rms * w_sb
+            inv_rms = nl.ndarray((p_max, 1), dtype=nl.float32, buffer=nl.sbuf)
+            nisa.activation(dst=inv_rms, op=nl.rsqrt, data=sq_mean_eps)
 
-            row_amax = nl.max(nl.abs(norm_sb), axis=[1], keepdims=True)
-            row_scale = nl.maximum(row_amax / FP8_E4M3FN_MAX, 1e-12)
-            scaled_sb = norm_sb / row_scale
+            norm_unweighted = nl.ndarray((p_max, hidden), dtype=nl.float32, buffer=nl.sbuf)
+            nisa.tensor_scalar(dst=norm_unweighted, data=x_sb, op0=nl.multiply, operand0=inv_rms)
+            norm_sb = nl.ndarray((p_max, hidden), dtype=nl.float32, buffer=nl.sbuf)
+            nisa.tensor_tensor(dst=norm_sb, data1=norm_unweighted, data2=w_sb, op=nl.multiply)
 
-            q_sb = nl.ndarray((p_max, hidden), dtype=nl.float8_e4m3, buffer=nl.sbuf)
-            nisa.tensor_copy(dst=q_sb, src=scaled_sb)
+            abs_sb = nl.ndarray((p_max, hidden), dtype=nl.float32, buffer=nl.sbuf)
+            nisa.activation(dst=abs_sb, op=nl.abs, data=norm_sb)
+            row_amax = nl.ndarray((p_max, 1), dtype=nl.float32, buffer=nl.sbuf)
+            nisa.tensor_reduce(dst=row_amax, op=nl.max, data=abs_sb, axis=1, keepdims=True)
 
-            nisa.dma_copy(
-                dst=q_out_hbm[row_off : row_off + p_max, :],
-                src=q_sb,
-                oob_mode=nisa.oob_mode.skip,
+            row_scale_raw = nl.ndarray((p_max, 1), dtype=nl.float32, buffer=nl.sbuf)
+            nisa.tensor_scalar(
+                dst=row_scale_raw,
+                data=row_amax,
+                op0=nl.multiply,
+                operand0=inv_fp8_max,
+                op1=nl.maximum,
+                operand1=1e-12,
             )
-            nisa.dma_copy(
-                dst=scale_out_hbm[row_off : row_off + p_max, :],
-                src=row_scale,
-                oob_mode=nisa.oob_mode.skip,
-            )
+
+            inv_scale = nl.ndarray((p_max, 1), dtype=nl.float32, buffer=nl.sbuf)
+            nisa.reciprocal(dst=inv_scale, data=row_scale_raw)
+            scaled_sb = nl.ndarray((p_max, hidden), dtype=nl.float32, buffer=nl.sbuf)
+            nisa.tensor_scalar(dst=scaled_sb, data=norm_sb, op0=nl.multiply, operand0=inv_scale)
+
+            q_fp8_sb = nl.ndarray((p_max, hidden), dtype=nl.float8_e4m3, buffer=nl.sbuf)
+            nisa.tensor_copy(dst=q_fp8_sb, src=scaled_sb)
+            q_f32_sb = nl.ndarray((p_max, hidden), dtype=nl.float32, buffer=nl.sbuf)
+            nisa.tensor_copy(dst=q_f32_sb, src=q_fp8_sb)
+
+            nisa.dma_copy(dst=q_out_hbm[row_off : row_off + p_max, 0:hidden], src=q_f32_sb)
+            nisa.dma_copy(dst=scale_out_hbm[row_off : row_off + p_max, 0:1], src=row_scale_raw)
 
         return q_out_hbm, scale_out_hbm
 
@@ -229,10 +257,8 @@ def simulate_fused_rmsnorm_quant(
         )
     nki = importlib.import_module("nki")
 
-    q_out, scales = nki.simulate(
-        fused_rmsnorm_quant_nki,
-        x,
-        weight.reshape(1, -1),
-        eps=eps,
-    )
-    return np.asarray(q_out), np.asarray(scales, dtype=np.float32).squeeze(-1)
+    p_max = min(x.shape[0], 128)
+    w_rep = np.broadcast_to(weight.astype(np.float32)[None, :], (p_max, weight.size)).copy()
+    sim_fn = nki.simulate(fused_rmsnorm_quant_nki)
+    q_out, scales = sim_fn(np.ascontiguousarray(x.astype(np.float32)), w_rep, float(eps))
+    return np.asarray(q_out, dtype=np.float32), np.asarray(scales, dtype=np.float32).squeeze(-1)

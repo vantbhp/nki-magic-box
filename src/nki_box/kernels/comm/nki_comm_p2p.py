@@ -179,6 +179,7 @@ def _define_nki_comm_p2p_kernel() -> Any:
 
     nki = importlib.import_module("nki")
     ncc = importlib.import_module("nki.collectives")
+    nisa = importlib.import_module("nki.isa")
     nl = importlib.import_module("nki.language")
 
     def _nki_comm_p2p_send_recv_kernel(
@@ -186,14 +187,20 @@ def _define_nki_comm_p2p_kernel() -> Any:
         source_target_pairs: list[tuple[int, int]],
     ) -> Any:
         """1-hop inter-stage mailbox exchange via `ncc.collective_permute` on NeuronLink-v3."""
-        recv_mailbox_hbm = nl.zeros(
+        src_priv = nl.ndarray(
+            send_mailbox_hbm.shape,
+            dtype=send_mailbox_hbm.dtype,
+            buffer=nl.private_hbm,
+        )
+        recv_mailbox_hbm = nl.ndarray(
             send_mailbox_hbm.shape,
             dtype=send_mailbox_hbm.dtype,
             buffer=nl.shared_hbm,
         )
+        nisa.dma_copy(dst=src_priv, src=send_mailbox_hbm)
         ncc.collective_permute(
-            dst=recv_mailbox_hbm,
-            src=send_mailbox_hbm,
+            srcs=[src_priv],
+            dsts=[recv_mailbox_hbm],
             source_target_pairs=source_target_pairs,
         )
         return recv_mailbox_hbm
@@ -223,9 +230,13 @@ def run_multi_rank_p2p_simulation(
         raise ValueError(f"Expected {world_size} per-rank inputs, got {len(rank_inputs)}")
 
     pairs = build_snake_pp_tp_pairs(pp_degree=pp_degree, tp_degree=tp_degree, wrap_ring=wrap_ring)
+    per_rank_inputs = [
+        ((np.ascontiguousarray(arr.astype(np.float32)),), {"source_target_pairs": pairs})
+        for arr in rank_inputs
+    ]
     outputs = nki.multi_rank_simulate(
         nki_comm_p2p_send_recv_nki,
         world_size=world_size,
-        inputs=[(arr, pairs) for arr in rank_inputs],
+        per_rank_inputs=per_rank_inputs,
     )
     return [np.asarray(out, dtype=np.float32) for out in outputs]

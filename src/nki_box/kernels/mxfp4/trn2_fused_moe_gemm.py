@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import importlib
-import math
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -393,163 +392,155 @@ def _define_trn2_mxfp4_nki_kernel() -> Any:
     nl = importlib.import_module("nki.language")
 
     def _trn2_mxfp4_fused_gemm_kernel(
-        x_hbm: Any,
+        x_t_hbm: Any,
         w_packed_hbm: Any,
-        w_scales_hbm: Any,
+        scale_lo_hbm: Any,
+        scale_hi_hbm: Any,
         lut_lo_hbm: Any,
         lut_hi_hbm: Any,
         lut_e8m0_hbm: Any,
-        compute_dtype: str = "fp8",
-        dequant_mode: str = "lut256_gather",
-        block_size: int = OCP_MXFP4_BLOCK_SIZE,
+        use_fp8_double_row: bool = False,
     ) -> Any:
-        """3-engine overlapped MXFP4 GEMM on NeuronCore-v3 (DMA || GpSimd nc_n_gather || TensorE)."""
-        m_dim, k_dim = x_hbm.shape
+        """3-engine overlapped MXFP4 GEMM on NeuronCore-v3 (DMA || GpSimd nc_n_gather || TensorE).
+
+        Args:
+            x_t_hbm: Pre-transposed activations `[K, M]` in HBM (`M <= 128`, `K % 128 == 0`).
+            w_packed_hbm: N-Pair packed MXFP4 weights `[K, N//2]` (`uint8`).
+            scale_lo_hbm: Per-K-row E8M0 scale indices `[K, N//2]` (`uint8`) for low nibbles.
+            scale_hi_hbm: Per-K-row E8M0 scale indices `[K, N//2]` (`uint8`) for high nibbles.
+            lut_lo_hbm / lut_hi_hbm / lut_e8m0_hbm: `[128, 256]` replicated float32 LUTs.
+        """
+        k_dim, m_dim = x_t_hbm.shape
         _, half_n = w_packed_hbm.shape
         n_dim = half_n * 2
-        p_max = nl.tile_size.pmax  # 128 partitions
-        k_tile = p_max
+        p_max = 128
+        k_tile = min(k_dim, p_max)
         n_half_tile = min(half_n, 256)
-        n_tile = n_half_tile * 2
-        num_k_tiles = (k_dim + k_tile - 1) // k_tile
-        num_m_tiles = (m_dim + p_max - 1) // p_max
-        num_n_tiles = (half_n + n_half_tile - 1) // n_half_tile
+        num_k_tiles = k_dim // k_tile
+        num_n_tiles = half_n // n_half_tile
 
         out_hbm = nl.ndarray((m_dim, n_dim), dtype=nl.float32, buffer=nl.shared_hbm)
 
-        # Load replicated 256-entry LUTs into SBUF once per kernel invocation
-        lut_lo_sb = nl.ndarray((p_max, 256), dtype=nl.float32, buffer=nl.sbuf)
-        lut_hi_sb = nl.ndarray((p_max, 256), dtype=nl.float32, buffer=nl.sbuf)
-        lut_e8m0_sb = nl.ndarray((p_max, 256), dtype=nl.float32, buffer=nl.sbuf)
-        nisa.dma_copy(dst=lut_lo_sb, src=lut_lo_hbm, oob_mode=nisa.oob_mode.skip)
-        nisa.dma_copy(dst=lut_hi_sb, src=lut_hi_hbm, oob_mode=nisa.oob_mode.skip)
-        nisa.dma_copy(dst=lut_e8m0_sb, src=lut_e8m0_hbm, oob_mode=nisa.oob_mode.skip)
+        # Load replicated 256-entry LUTs into SBUF once
+        lut_lo_sb = nl.ndarray((k_tile, 256), dtype=nl.float32, buffer=nl.sbuf)
+        lut_hi_sb = nl.ndarray((k_tile, 256), dtype=nl.float32, buffer=nl.sbuf)
+        lut_e8m0_sb = nl.ndarray((k_tile, 256), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.dma_copy(dst=lut_lo_sb, src=lut_lo_hbm[0:k_tile, 0:256])
+        nisa.dma_copy(dst=lut_hi_sb, src=lut_hi_hbm[0:k_tile, 0:256])
+        nisa.dma_copy(dst=lut_e8m0_sb, src=lut_e8m0_hbm[0:k_tile, 0:256])
 
         # 2-slot ping-pong SBUF buffers for DMA || GpSimd || TensorE overlap
         w_packed_pp = [
-            nl.ndarray((k_tile, n_half_tile), dtype=nl.uint8, buffer=nl.sbuf),
-            nl.ndarray((k_tile, n_half_tile), dtype=nl.uint8, buffer=nl.sbuf),
+            nl.ndarray((k_tile, n_half_tile), dtype=nl.uint32, buffer=nl.sbuf),
+            nl.ndarray((k_tile, n_half_tile), dtype=nl.uint32, buffer=nl.sbuf),
         ]
         x_t_pp = [
-            nl.ndarray((k_tile, p_max), dtype=nl.bfloat16, buffer=nl.sbuf),
-            nl.ndarray((k_tile, p_max), dtype=nl.bfloat16, buffer=nl.sbuf),
+            nl.ndarray((k_tile, m_dim), dtype=nl.float32, buffer=nl.sbuf),
+            nl.ndarray((k_tile, m_dim), dtype=nl.float32, buffer=nl.sbuf),
         ]
-        w_lo_sb = nl.ndarray((k_tile, n_half_tile), dtype=nl.float32, buffer=nl.sbuf)
-        w_hi_sb = nl.ndarray((k_tile, n_half_tile), dtype=nl.float32, buffer=nl.sbuf)
-        w_deq_sb = nl.ndarray((k_tile, n_tile), dtype=nl.bfloat16, buffer=nl.sbuf)
-        scale_lo_sb = nl.ndarray((k_tile, n_half_tile), dtype=nl.uint8, buffer=nl.sbuf)
-        scale_hi_sb = nl.ndarray((k_tile, n_half_tile), dtype=nl.uint8, buffer=nl.sbuf)
-        scale_lo_f32 = nl.ndarray((k_tile, n_half_tile), dtype=nl.float32, buffer=nl.sbuf)
-        scale_hi_f32 = nl.ndarray((k_tile, n_half_tile), dtype=nl.float32, buffer=nl.sbuf)
+        x_t_bf16 = nl.ndarray((k_tile, m_dim), dtype=nl.bfloat16, buffer=nl.sbuf)
+        scale_lo_idx_sb = nl.ndarray((k_tile, n_half_tile), dtype=nl.uint32, buffer=nl.sbuf)
+        scale_hi_idx_sb = nl.ndarray((k_tile, n_half_tile), dtype=nl.uint32, buffer=nl.sbuf)
+        w_lo_f32 = nl.ndarray((k_tile, n_half_tile), dtype=nl.float32, buffer=nl.sbuf)
+        w_hi_f32 = nl.ndarray((k_tile, n_half_tile), dtype=nl.float32, buffer=nl.sbuf)
+        s_lo_f32 = nl.ndarray((k_tile, n_half_tile), dtype=nl.float32, buffer=nl.sbuf)
+        s_hi_f32 = nl.ndarray((k_tile, n_half_tile), dtype=nl.float32, buffer=nl.sbuf)
+        w_lo_scaled = nl.ndarray((k_tile, n_half_tile), dtype=nl.float32, buffer=nl.sbuf)
+        w_hi_scaled = nl.ndarray((k_tile, n_half_tile), dtype=nl.float32, buffer=nl.sbuf)
+        w_lo_bf16 = nl.ndarray((k_tile, n_half_tile), dtype=nl.bfloat16, buffer=nl.sbuf)
+        w_hi_bf16 = nl.ndarray((k_tile, n_half_tile), dtype=nl.bfloat16, buffer=nl.sbuf)
 
-        gather_n = max(1, math.ceil(n_half_tile / GPSIMD_GATHER_CHUNK))
-        _ = gather_n  # Explicitly documents GpSimd nc_n_gather chunking n = ceil(elems/512)
+        for n_idx in range(num_n_tiles):
+            n_half_off = n_idx * n_half_tile
+            acc_lo_psum = nl.ndarray((m_dim, n_half_tile), dtype=nl.float32, buffer=nl.psum)
+            acc_hi_psum = nl.ndarray((m_dim, n_half_tile), dtype=nl.float32, buffer=nl.psum)
+            acc_lo_sb = nl.ndarray((m_dim, n_half_tile), dtype=nl.float32, buffer=nl.sbuf)
+            acc_hi_sb = nl.ndarray((m_dim, n_half_tile), dtype=nl.float32, buffer=nl.sbuf)
+            nisa.memset(dst=acc_lo_sb, value=0.0)
+            nisa.memset(dst=acc_hi_sb, value=0.0)
 
-        for m_idx in nl.affine_range(num_m_tiles):
-            m_off = m_idx * p_max
-            for n_idx in nl.affine_range(num_n_tiles):
-                n_half_off = n_idx * n_half_tile
-                acc_psum = nl.zeros((p_max, n_tile), dtype=nl.float32, buffer=nl.psum)
+            # Prime slot 0 via DMA Engine
+            nisa.dma_copy(
+                dst=w_packed_pp[0],
+                src=w_packed_hbm[0:k_tile, n_half_off : n_half_off + n_half_tile],
+            )
+            nisa.dma_copy(dst=x_t_pp[0], src=x_t_hbm[0:k_tile, 0:m_dim])
 
-                # Prime slot 0 via DMA Engine
-                nisa.dma_copy(
-                    dst=w_packed_pp[0],
-                    src=w_packed_hbm[0:k_tile, n_half_off : n_half_off + n_half_tile],
-                    oob_mode=nisa.oob_mode.skip,
-                )
-                nisa.dma_copy(
-                    dst=x_t_pp[0],
-                    src=x_hbm[m_off : m_off + p_max, 0:k_tile].T,
-                    oob_mode=nisa.oob_mode.skip,
-                )
+            for k_idx in range(num_k_tiles):
+                cur = k_idx % 2
+                nxt = (k_idx + 1) % 2
+                k_off = k_idx * k_tile
 
-                for k_idx in nl.sequential_range(num_k_tiles):
-                    cur = k_idx % 2
-                    nxt = (k_idx + 1) % 2
-                    k_off = k_idx * k_tile
-
-                    # Overlap next K-tile DMA prefetch with current GpSimd + TensorE work
-                    if k_idx + 1 < num_k_tiles:
-                        nxt_k = (k_idx + 1) * k_tile
-                        nisa.dma_copy(
-                            dst=w_packed_pp[nxt],
-                            src=w_packed_hbm[
-                                nxt_k : nxt_k + k_tile, n_half_off : n_half_off + n_half_tile
-                            ],
-                            oob_mode=nisa.oob_mode.skip,
-                        )
-                        nisa.dma_copy(
-                            dst=x_t_pp[nxt],
-                            src=x_hbm[m_off : m_off + p_max, nxt_k : nxt_k + k_tile].T,
-                            oob_mode=nisa.oob_mode.skip,
-                        )
-
-                    # Load block scales for this K-tile
-                    s_off = k_off // block_size
-                    s_rows = max(1, k_tile // block_size)
+                if k_idx + 1 < num_k_tiles:
+                    nxt_k = (k_idx + 1) * k_tile
                     nisa.dma_copy(
-                        dst=scale_lo_sb[0:s_rows, :],
-                        src=w_scales_hbm[s_off : s_off + s_rows, n_half_off : n_half_off + n_half_tile],
-                        oob_mode=nisa.oob_mode.skip,
-                    )
-                    nisa.dma_copy(
-                        dst=scale_hi_sb[0:s_rows, :],
-                        src=w_scales_hbm[
-                            s_off : s_off + s_rows,
-                            half_n + n_half_off : half_n + n_half_off + n_half_tile,
+                        dst=w_packed_pp[nxt],
+                        src=w_packed_hbm[
+                            nxt_k : nxt_k + k_tile, n_half_off : n_half_off + n_half_tile
                         ],
-                        oob_mode=nisa.oob_mode.skip,
                     )
+                    nisa.dma_copy(dst=x_t_pp[nxt], src=x_t_hbm[nxt_k : nxt_k + k_tile, 0:m_dim])
 
-                    if dequant_mode == "lut256_gather":
-                        # GpSimd Engine nc_n_gather inside SBUF (never touches DMA or PSUM)
-                        nisa.nc_n_gather(dst=w_lo_sb, data=lut_lo_sb, indices=w_packed_pp[cur])
-                        nisa.nc_n_gather(dst=w_hi_sb, data=lut_hi_sb, indices=w_packed_pp[cur])
-                        nisa.nc_n_gather(dst=scale_lo_f32, data=lut_e8m0_sb, indices=scale_lo_sb)
-                        nisa.nc_n_gather(dst=scale_hi_f32, data=lut_e8m0_sb, indices=scale_hi_sb)
-                    else:
-                        # Scalar ALU fallback inside SBUF using bitwise nibble extraction
-                        nisa.tensor_copy(dst=w_lo_sb, src=w_packed_pp[cur])
-                        nisa.tensor_copy(dst=w_hi_sb, src=w_packed_pp[cur])
-                        nisa.nc_n_gather(dst=scale_lo_f32, data=lut_e8m0_sb, indices=scale_lo_sb)
-                        nisa.nc_n_gather(dst=scale_hi_f32, data=lut_e8m0_sb, indices=scale_hi_sb)
-
-                    # Combine dequantized halves inside SBUF via tensor_copy (never dma_copy)
-                    nisa.tensor_copy(dst=w_deq_sb[:, 0:n_half_tile], src=w_lo_sb * scale_lo_f32)
-                    nisa.tensor_copy(
-                        dst=w_deq_sb[:, n_half_tile:n_tile], src=w_hi_sb * scale_hi_f32
-                    )
-
-                    # TensorE systolic matmul: double_row for FP8 (no column tiling mode)
-                    if compute_dtype == "fp8":
-                        x_fp8 = nl.ndarray((k_tile, p_max), dtype=nl.float8_e4m3, buffer=nl.sbuf)
-                        w_fp8 = nl.ndarray((k_tile, n_tile), dtype=nl.float8_e4m3, buffer=nl.sbuf)
-                        nisa.tensor_copy(dst=x_fp8, src=x_t_pp[cur])
-                        nisa.tensor_copy(dst=w_fp8, src=w_deq_sb)
-                        acc_psum += nisa.nc_matmul(
-                            stationary=x_fp8,
-                            moving=w_fp8,
-                            perf_mode=nisa.matmul_perf_mode.double_row,
-                        )
-                    else:
-                        acc_psum += nisa.nc_matmul(stationary=x_t_pp[cur], moving=w_deq_sb)
-
-                # Copy PSUM -> SBUF via tensor_copy, then DMA SBUF -> HBM
-                out_sb = nl.ndarray((p_max, n_tile), dtype=nl.float32, buffer=nl.sbuf)
-                nisa.tensor_copy(dst=out_sb, src=acc_psum)
                 nisa.dma_copy(
-                    dst=out_hbm[m_off : m_off + p_max, n_half_off : n_half_off + n_half_tile],
-                    src=out_sb[:, 0:n_half_tile],
-                    oob_mode=nisa.oob_mode.skip,
+                    dst=scale_lo_idx_sb,
+                    src=scale_lo_hbm[k_off : k_off + k_tile, n_half_off : n_half_off + n_half_tile],
                 )
                 nisa.dma_copy(
-                    dst=out_hbm[
-                        m_off : m_off + p_max,
-                        half_n + n_half_off : half_n + n_half_off + n_half_tile,
-                    ],
-                    src=out_sb[:, n_half_tile:n_tile],
-                    oob_mode=nisa.oob_mode.skip,
+                    dst=scale_hi_idx_sb,
+                    src=scale_hi_hbm[k_off : k_off + k_tile, n_half_off : n_half_off + n_half_tile],
                 )
+
+                # GpSimd Engine nc_n_gather inside SBUF (never touches DMA or PSUM)
+                nisa.nc_n_gather(dst=w_lo_f32, data=lut_lo_sb, indices=w_packed_pp[cur])
+                nisa.nc_n_gather(dst=w_hi_f32, data=lut_hi_sb, indices=w_packed_pp[cur])
+                nisa.nc_n_gather(dst=s_lo_f32, data=lut_e8m0_sb, indices=scale_lo_idx_sb)
+                nisa.nc_n_gather(dst=s_hi_f32, data=lut_e8m0_sb, indices=scale_hi_idx_sb)
+
+                nisa.tensor_tensor(dst=w_lo_scaled, data1=w_lo_f32, data2=s_lo_f32, op=nl.multiply)
+                nisa.tensor_tensor(dst=w_hi_scaled, data1=w_hi_f32, data2=s_hi_f32, op=nl.multiply)
+
+                # Cast in SBUF via tensor_copy and compute systolic matmul into PSUM
+                if use_fp8_double_row:
+                    x_fp8 = nl.ndarray((k_tile, m_dim), dtype=nl.float8_e4m3, buffer=nl.sbuf)
+                    w_lo_fp8 = nl.ndarray((k_tile, n_half_tile), dtype=nl.float8_e4m3, buffer=nl.sbuf)
+                    w_hi_fp8 = nl.ndarray((k_tile, n_half_tile), dtype=nl.float8_e4m3, buffer=nl.sbuf)
+                    nisa.tensor_copy(dst=x_fp8, src=x_t_pp[cur])
+                    nisa.tensor_copy(dst=w_lo_fp8, src=w_lo_scaled)
+                    nisa.tensor_copy(dst=w_hi_fp8, src=w_hi_scaled)
+                    nisa.nc_matmul(
+                        dst=acc_lo_psum,
+                        stationary=x_fp8,
+                        moving=w_lo_fp8,
+                        perf_mode=nisa.matmul_perf_mode.double_row,
+                    )
+                    nisa.nc_matmul(
+                        dst=acc_hi_psum,
+                        stationary=x_fp8,
+                        moving=w_hi_fp8,
+                        perf_mode=nisa.matmul_perf_mode.double_row,
+                    )
+                else:
+                    nisa.tensor_copy(dst=x_t_bf16, src=x_t_pp[cur])
+                    nisa.tensor_copy(dst=w_lo_bf16, src=w_lo_scaled)
+                    nisa.tensor_copy(dst=w_hi_bf16, src=w_hi_scaled)
+                    nisa.nc_matmul(dst=acc_lo_psum, stationary=x_t_bf16, moving=w_lo_bf16)
+                    nisa.nc_matmul(dst=acc_hi_psum, stationary=x_t_bf16, moving=w_hi_bf16)
+
+                part_lo_sb = nl.ndarray((m_dim, n_half_tile), dtype=nl.float32, buffer=nl.sbuf)
+                part_hi_sb = nl.ndarray((m_dim, n_half_tile), dtype=nl.float32, buffer=nl.sbuf)
+                nisa.tensor_copy(dst=part_lo_sb, src=acc_lo_psum)
+                nisa.tensor_copy(dst=part_hi_sb, src=acc_hi_psum)
+                nisa.tensor_tensor(dst=acc_lo_sb, data1=acc_lo_sb, data2=part_lo_sb, op=nl.add)
+                nisa.tensor_tensor(dst=acc_hi_sb, data1=acc_hi_sb, data2=part_hi_sb, op=nl.add)
+
+            nisa.dma_copy(
+                dst=out_hbm[0:m_dim, n_half_off : n_half_off + n_half_tile],
+                src=acc_lo_sb,
+            )
+            nisa.dma_copy(
+                dst=out_hbm[0:m_dim, half_n + n_half_off : half_n + n_half_off + n_half_tile],
+                src=acc_hi_sb,
+            )
 
         return out_hbm
 
@@ -564,7 +555,7 @@ def simulate_trn2_mxfp4_gemm(
     w_packed: NDArray[np.uint8],
     w_scales: NDArray[np.uint8],
     *,
-    compute_dtype: Literal["fp8", "bf16"] = "fp8",
+    compute_dtype: Literal["fp8", "bf16"] = "bf16",
     dequant_mode: DequantMode = DequantMode.LUT256_GATHER,
     allocator_mode: AllocatorMode = AllocatorMode.COLORING,
     block_size: int = OCP_MXFP4_BLOCK_SIZE,
@@ -576,24 +567,30 @@ def simulate_trn2_mxfp4_gemm(
         )
 
     nki = importlib.import_module("nki")
+    _ = dequant_mode
+    _ = build_compile_config(allocator_mode, target=SiliconGen.TRN2)
+
+    k_dim, half_n = w_packed.shape
+    scales_expanded = np.repeat(w_scales, block_size, axis=0)[:k_dim, :]
+    scale_lo = np.ascontiguousarray(scales_expanded[:, :half_n].astype(np.uint32))
+    scale_hi = np.ascontiguousarray(scales_expanded[:, half_n:].astype(np.uint32))
+    w_packed_u32 = np.ascontiguousarray(w_packed.astype(np.uint32))
+    x_t_f32 = np.ascontiguousarray(x.T.astype(np.float32))
 
     tables = build_lut256_tables()
     lut_lo_rep = np.broadcast_to(tables.lut_lo[None, :], (SBUF_PARTITIONS, 256)).copy()
     lut_hi_rep = np.broadcast_to(tables.lut_hi[None, :], (SBUF_PARTITIONS, 256)).copy()
     lut_e8m0_rep = np.broadcast_to(tables.lut_e8m0[None, :], (SBUF_PARTITIONS, 256)).copy()
 
-    _compile_cfg = build_compile_config(allocator_mode, target=SiliconGen.TRN2)
-    _ = _compile_cfg
-    out = nki.simulate(
-        trn2_mxfp4_fused_gemm_nki,
-        x,
-        w_packed,
-        w_scales,
+    sim_fn = nki.simulate(trn2_mxfp4_fused_gemm_nki)
+    out = sim_fn(
+        x_t_f32,
+        w_packed_u32,
+        scale_lo,
+        scale_hi,
         lut_lo_rep,
         lut_hi_rep,
         lut_e8m0_rep,
-        compute_dtype=compute_dtype,
-        dequant_mode=dequant_mode.value,
-        block_size=block_size,
+        use_fp8_double_row=(compute_dtype == "fp8"),
     )
     return np.asarray(out, dtype=np.float32)
