@@ -13,6 +13,7 @@ from typing import Literal
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
+from nki_box.contracts.hardware import HardwareProfile, load_hardware_profile
 from nki_box.contracts.ir import StackConfig
 from nki_box.contracts.placement import PlacementPlan
 from nki_box.contracts.telemetry import (
@@ -60,6 +61,7 @@ class GatewayTelemetryState:
         plugin_metrics_provider: Callable[[], list[CPUPluginMetric]],
         chip_telemetry_provider: Callable[[PlacementPlan, Literal["silicon", "sim"]], list[ChipTelemetry]]
         | None = None,
+        hardware_profile: HardwareProfile | None = None,
         instance_id: str | None = None,
     ) -> None:
         self.stack = stack
@@ -70,6 +72,11 @@ class GatewayTelemetryState:
         self.transport = transport
         self._plugin_metrics_provider = plugin_metrics_provider
         self._chip_telemetry_provider = chip_telemetry_provider
+        self.hardware_profile: HardwareProfile = (
+            hardware_profile
+            if hardware_profile is not None
+            else load_hardware_profile(stack.hardware.instance_type)
+        )
         self.instance_id = instance_id
 
         self.spot_state: SpotState = (
@@ -149,10 +156,12 @@ class GatewayTelemetryState:
                 for coord in stage.chips:
                     chip_map[coord.chip_id] = (slc.pool_id, stage_label, engine)
 
+        torus_cols = max(1, self.hardware_profile.torus_cols)
+        lncs_per_chip = max(1, self.plan.total_lncs // max(1, self.plan.total_chips))
         frames: list[ChipTelemetry] = []
         for chip_id in range(self.plan.total_chips):
-            row = chip_id // 4
-            col = chip_id % 4
+            row = chip_id // torus_cols
+            col = chip_id % torus_cols
             pool_id, stage_id, engine = chip_map.get(
                 chip_id,
                 (None, None, "cpu-sim" if self.mode == "sim" else "nki-native"),
@@ -164,9 +173,9 @@ class GatewayTelemetryState:
                     col=col,
                     pool_id=pool_id,
                     stage_id=stage_id,
-                    lnc_utilization_pct=[None, None, None, None],
+                    lnc_utilization_pct=[None] * lncs_per_chip,
                     hbm_used_gib=None,
-                    hbm_total_gib=96.0,
+                    hbm_total_gib=self.hardware_profile.hbm_gib_per_chip,
                     temp_celsius=None,
                     neuronlink_errors=None,
                     kernel_engine="cpu-sim" if self.mode == "sim" else engine,
@@ -200,8 +209,8 @@ class GatewayTelemetryState:
                 )
 
         host_hub_telemetry = HostHubTelemetry(
-            vcpus_total=192,
-            ddr5_total_gib=2048.0,
+            vcpus_total=self.hardware_profile.host_vcpus,
+            ddr5_total_gib=self.hardware_profile.host_ram_gib,
             hbm_used_gib=0.0,
             active_microbatches=occ.active_microbatches,
             configured_min_microbatches=occ.configured_min_microbatches,

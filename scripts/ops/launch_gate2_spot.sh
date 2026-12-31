@@ -125,7 +125,7 @@ INSTANCE_ID="$(aws ec2 run-instances \
   --launch-template "LaunchTemplateId=${LAUNCH_TEMPLATE_ID},Version=\$Latest" \
   --image-id "${UBUNTU_AMI}" \
   --placement "AvailabilityZone=${BEST_AZ}" \
-  --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=nki-magic-box-gate2-spot},{Key=MaxRuntimeHours,Value=4}]" \
+  --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=nki-magic-box-gate2-spot},{Key=Project,Value=nki-magic-box},{Key=Environment,Value=gate2},{Key=MaxRuntimeHours,Value=4}]" \
   --query "Instances[0].InstanceId" \
   --output text)"
 

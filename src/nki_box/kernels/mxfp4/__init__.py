@@ -29,6 +29,7 @@ from nki_box.kernels.mxfp4.trn2_fused_moe_gemm import (
     sbuf_budget_report,
     simulate_trn2_mxfp4_gemm,
     trn2_mxfp4_fused_gemm_nki,
+    validate_trn2_mxfp4_gemm_shapes,
 )
 from nki_box.kernels.mxfp4.trn3_mx_matmul import (
     reference_trn3_mx_matmul,
@@ -65,4 +66,5 @@ __all__ = [
     "trn3_mxfp4_hw_matmul_nki",
     "unpack_mxfp4_adjacent",
     "unpack_mxfp4_npair",
+    "validate_trn2_mxfp4_gemm_shapes",
 ]

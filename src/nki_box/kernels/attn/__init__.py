@@ -14,6 +14,7 @@ from nki_box.kernels.attn.flash_attn_gqa_split_kv import (
     reference_mla_unabsorbed_attention,
     simulate_flash_attn_gqa,
     simulate_flash_attn_single_head,
+    validate_flash_attn_gqa_shapes,
 )
 
 __all__ = [
@@ -29,4 +30,5 @@ __all__ = [
     "reference_mla_unabsorbed_attention",
     "simulate_flash_attn_gqa",
     "simulate_flash_attn_single_head",
+    "validate_flash_attn_gqa_shapes",
 ]

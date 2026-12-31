@@ -57,15 +57,17 @@ uv run nki-box cache push configs/stacks/canonical_10_4_2.yaml --cache-dir /mnt/
 # Golden Path 2: Single-chip / 16x1 DP baseline
 uv run nki-box up configs/stacks/multi_16x1_qwen4.yaml --host 127.0.0.1 --port 8000
 uv run python scripts/bench/run_serving_bench.py \
-  --base-url http://127.0.0.1:8000 \
-  --concurrency 1,8,16,32 \
+  --gateway-url http://127.0.0.1:8000 \
+  --model qwen4-35b-a3b-fp8-s00 \
+  --concurrencies 1 8 16 32 \
   --output benchmarks/results/gate2_16x1_qwen4.json
 
 # Golden Path 1: Amazon-FMR/Ergo MXFP4 on CANONICAL_10_4_2 (PP=5 x TP=8 Snake + Pool B + Pool C)
 uv run nki-box up configs/stacks/canonical_10_4_2.yaml --host 127.0.0.1 --port 8000
 uv run python scripts/bench/run_serving_bench.py \
-  --base-url http://127.0.0.1:8000 \
-  --concurrency 1,5,12,24 \
+  --gateway-url http://127.0.0.1:8000 \
+  --model ergo-1.1t-mxfp4 \
+  --concurrencies 1 5 12 24 \
   --output benchmarks/results/gate2_canonical_10_4_2_ergo.json
 ```
 - **Record:** Measured `TTFT` (P50/P90), `TPOT` (P50/P90), per-user `tok/s`, aggregate `tok/s/chip`, live EC2 Spot hourly rate (`us-east-2`), and effective `$/1M output tokens`.
@@ -74,10 +76,10 @@ uv run python scripts/bench/run_serving_bench.py \
 ```bash
 # Capture device trace for mxfp4_moe GEMM and 5-stage Snake decode step
 neuron-profile capture \
-  -n build/neff/mxfp4_tile_dequant_matmul_trn2_lnc2_linear.neff \
+  -n build/neff/trn2_mxfp4_fused_gemm_bf16_trn2_lnc2_linear.neff \
   -s build/profiles/mxfp4_moe_linear.ntff
 
-neuron-profile view -n build/neff/mxfp4_tile_dequant_matmul_trn2_lnc2_linear.neff \
+neuron-profile view -n build/neff/trn2_mxfp4_fused_gemm_bf16_trn2_lnc2_linear.neff \
   -s build/profiles/mxfp4_moe_linear.ntff --output-format summary-json \
   > build/profiles/mxfp4_moe_linear_summary.json
 ```
@@ -86,6 +88,7 @@ neuron-profile view -n build/neff/mxfp4_tile_dequant_matmul_trn2_lnc2_linear.nef
 ### Step 6 — Spot 2-Minute ITN Chaos & Overflow Failover Test
 ```bash
 # Trigger simulated 2-minute EC2 Spot Interruption Notice while active SSE streams are in flight
+# Include `-H "X-Internal-Token: $NKI_BOX_DRAIN_TOKEN"` when NKI_BOX_DRAIN_TOKEN / NKI_BOX_WORKER_TOKEN is set.
 curl -X POST http://127.0.0.1:8000/internal/drain \
   -H "Content-Type: application/json" \
   -d '{"drain_timeout_sec": 90}'

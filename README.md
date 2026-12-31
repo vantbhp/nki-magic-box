@@ -3,7 +3,7 @@
 [![Gate 1 CI](https://github.com/vantbhp/nki-magic-box/actions/workflows/gate1-ci.yml/badge.svg)](https://github.com/vantbhp/nki-magic-box/actions/workflows/gate1-ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](pyproject.toml)
-[![Stage: v0.1.1-gate1](https://img.shields.io/badge/Stage-v0.1.1--gate1-B45309.svg)](https://github.com/vantbhp/nki-magic-box/releases/tag/v0.1.1-gate1)
+[![Stage: v0.1.2-gate1](https://img.shields.io/badge/Stage-v0.1.2--gate1-B45309.svg)](https://github.com/vantbhp/nki-magic-box/releases/tag/v0.1.2-gate1)
 
 Clean-room Apache-2.0 (`0` `vllm-neuron` dependency) **inference and serving** toolkit targeting AWS Trainium2 (`trn2.48xlarge`): pre-silicon 4×4 2D Torus topology planner, `@nki.jit` NKI `0.8.1` forward kernels, `.safetensors` archetype weight mapper, and control-plane/runtime scaffolds.
 
@@ -52,6 +52,11 @@ Gate 1 runs two separate Neuron SDK jobs in `.github/workflows/gate1-ci.yml`:
 
 ## Architecture Overview
 
+### Architecture Boundary (Magic Box Ecosystem)
+
+- **`src/nki_box/gateway/` + `dashboard/` (Single-Node ESXi Host Client):** Acts as the AWS Trainium hypervisor node gateway & local 4×4 Torus UI. Exports all four `MagicBoxMesh` Prometheus gauges (`nki_box_inflight_requests`, `nki_box_queue_depth`, `nki_box_kv_cache_utilization`, `nki_box_prefix_cache_hit_rate`) on `GET /metrics`, supports single-pool port binding via `nki-box up --pool <pool_id> --port <port>`, honors `NKI_KERNEL_POLICY` / `NKI_BOX_USE_PATCH=0|1`, and emits `magic-box-mesh/v1` / `magic-box-node/v1` configs via `nki-box export-mesh`.
+- **`control_plane/` (Standalone Single-Node AWS Spot Mode):** External Layer 3A Spot lifecycle FSM, Fail-Closed PII Firewall, and Bedrock/OpenRouter Overflow Bridge intended for **standalone single-node AWS Spot deployments operating without `magic-box-mesh`**. When federated into a multi-vendor fleet, `magic-box-mesh` serves as the fleet L7 control plane.
+
 ```mermaid
 flowchart LR
   subgraph L3A["Layer 3A: External Control Plane (Outside Spot)"]
@@ -92,7 +97,7 @@ The table below reflects the exact placement emitted by `src/nki_box/planner/sol
 | Pool / Stage | Chips (Rank Order) | `NEURON_RT_VISIBLE_CORES` | Parallelism | Outbound Transition (`Stage k -> k+1`) |
 | :--- | :--- | :--- | :--- | :--- |
 | Pool B | `c0(0,0), c1(0,1), c2(0,2), c3(0,3)` | `0-15` | `TP=16` | none |
-| Pool C | `c6(1,2), c7(1,3)` | `24-31` | `TP=8` or `2×TP=4` | none |
+| Pool C | `c6(1,2), c7(1,3)` | `24-31` | `TP=1 × DP=8` (or `2×TP=4` / `TP=8`) | none |
 | Pool A · S0 (L0–12, `embed`) | `c4(1,0), c5(1,1)` | `16-23` | `TP=8` | `c4->c8` (`south`, `d=1`), `c5->c9` (`south`, `d=1`) |
 | Pool A · S1 (L13–25) | `c8(2,0), c9(2,1)` | `32-39` | `TP=8` | `c8->c12` (`south`, `d=1`), `c9->c13` (`south`, `d=1`) |
 | Pool A · S2 (L26–38) | `c12(3,0), c13(3,1)` | `48-55` | `TP=8` | `c12->c15` (`wrap_west`, `d=1`), `c13->c14` (`east`, `d=1`) |
@@ -110,12 +115,15 @@ The table below reflects the exact placement emitted by `src/nki_box/planner/sol
 uv sync --extra dev
 npm --prefix dashboard ci && npm --prefix dashboard run typecheck && npm --prefix dashboard run build
 
-# 2. Validate modeled 4x4 Torus placement plans
+# 2. Validate modeled 4x4 Torus placement plans and export MagicBoxMesh YAML
 uv run nki-box plan configs/stacks/canonical_10_4_2.yaml --strict
 uv run nki-box plan configs/stacks/multi_16x1_qwen4.yaml --strict
+uv run nki-box export-mesh configs/stacks/canonical_10_4_2.yaml --node-id aws-trn2-01 --tailscale-ip 100.64.30.1
 
 # 3. Start interactive Gate-1 CPU dry-run (OpenAI/Anthropic SSE + Dashboard at http://127.0.0.1:8000/)
 uv run nki-box up configs/stacks/canonical_10_4_2.yaml --simulate
+# Or bind an individual pool slice for MagicBoxMesh per-slice scraping:
+uv run nki-box up configs/stacks/canonical_10_4_2.yaml --simulate --pool pool_c --port 8002
 
 # 4. Run unit/oracle tests and static hygiene checks (any OS)
 uv run pytest tests/unit tests/gateway tests/sim
@@ -137,7 +145,7 @@ NKI Magic Box Plan: canonical-10-4-2-production (trn2.48xlarge, trn2)
  ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
   pool_a_snake_pp5_tp8   pool_a   ergo-1.1t-mxfp4   8×5×1      16-23,32-63    62.5%     960.0   posix_shm_stage_workers
   pool_b_row0_tp16       pool_b   qwen2.5-72b-fp8   16×1×1     0-15           25.0%     384.0   none
-  pool_c_row1e_tp8       pool_c   bge-m3-bf16       8×1×1      24-31          12.5%     192.0   none
+  pool_c_row1e_tp1_dp8   pool_c   bge-m3-bf16       1×1×8      24-31          12.5%     192.0   none
 
 Placement Invariants
 
@@ -178,4 +186,26 @@ docs/              # GATE2_SILICON_CHECKLIST.md, ISSUE_1_GATE2_TRACKING.md, ROAD
 
 - **Experimental tracks, runtime roadmap & QLoRA milestone:** see [docs/ROADMAP.md](docs/ROADMAP.md).
 - **Release history:** [CHANGELOG.md](CHANGELOG.md).
-- **License:** Apache License 2.0 — see [LICENSE](LICENSE) and [NOTICE](NOTICE).
+
+---
+
+## Magic Box GPU Hypervisor Ecosystem
+
+`nki-magic-box` is the AWS Trainium hypervisor node and local Host Client in the **Magic Box** clean-room inference infrastructure stack:
+
+| Repository | Layer / Target Accelerator | Core Stack |
+| :--- | :--- | :--- |
+| [**`magic-box-mesh`**](https://github.com/vantbhp/magic-box-mesh) | **Multi-Vendor Bare-Metal Fleet Control Plane** | Static Go (`CGO_ENABLED=0`) L7 OpenAI/Anthropic Proxy + KV Prefix Scorer + Zombie-GPU TBT Breaker + Surgical Canary + Tailscale/SSH/Compose Emitter |
+| [**`cuda-magic-box`**](https://github.com/vantbhp/cuda-magic-box) | NVIDIA Hopper (`H100` / `H100 NVL` / `H200`, `sm_90a`) & Blackwell (`B200` `sm_100a` / `B300` `sm_103a`) | SGLang + FlashInfer + TRT-LLM + DeepGEMM + MIG / MPS / MPS-on-MIG |
+| [**`rocm-magic-box`**](https://github.com/vantbhp/rocm-magic-box) | AMD Instinct `MI300X` / `MI325X` (`gfx942`) & `MI350X` / `MI355X` (`gfx950`) | SGLang + AITER + HIP + XCD (`SPX`/`DPX`/`QPX`/`CPX`) |
+| [**`nki-magic-box`**](https://github.com/vantbhp/nki-magic-box) *(this repo)* | **AWS Trainium (`trn1` / `trn2` / `trn3`)** | NKI `0.8.1` + 4×4 2D Torus Planner + `neuronx-cc` `.neff` CI + Single-Node Gateway & Torus Dashboard |
+| [**`tpu-magic-box`**](https://github.com/vantbhp/tpu-magic-box) | Google Cloud TPU | JAX / Pallas Backend |
+
+---
+
+## License, Trademark & Independent Project Disclaimer
+
+Licensed under the [Apache License, Version 2.0](LICENSE) (see [NOTICE](NOTICE)).
+
+- **Trademark Notice:** Amazon Web Services, AWS, AWS Trainium, AWS Neuron, NeuronCore, NeuronLink, Amazon Bedrock, Amazon EC2, Amazon S3, and Elastic Fabric Adapter (EFA) are trademarks of Amazon.com, Inc. or its affiliates. NVIDIA, CUDA, Hopper, Blackwell, NVLink, NVSwitch, and NCCL are trademarks and/or registered trademarks of NVIDIA Corporation. AMD, Instinct, ROCm, CDNA, Infinity Fabric, and RCCL are trademarks of Advanced Micro Devices, Inc. Google, Google Cloud, Cloud TPU, and JAX are trademarks of Google LLC. Tailscale and Tailnet are trademarks of Tailscale Inc. Docker is a trademark of Docker, Inc. Prometheus is a trademark of The Linux Foundation / CNCF. VMware and ESXi are trademarks of Broadcom Inc. / VMware LLC, referenced solely as a descriptive architectural analogy for accelerator virtualization. OpenAI and Anthropic are trademarks of their respective owners, referenced solely to identify public HTTP inference API wire compatibility.
+- **Independent Project Disclaimer:** `nki-magic-box` is an independent, clean-room open-source project maintained by the `nki-magic-box` contributors and is **not affiliated with, endorsed by, sponsored by, or certified by Amazon.com, Inc. / AWS, NVIDIA Corporation, Advanced Micro Devices, Inc., Google LLC, Tailscale Inc., Docker, Inc., The Linux Foundation / CNCF, or Broadcom Inc. / VMware LLC.**

@@ -203,11 +203,34 @@ class MicroBatchPipelineScheduler:
         )
 
     def complete(self, request_id: str) -> MicroBatchTicket | None:
-        """Release an active request slot once generation completes or aborts."""
+        """Release an active request slot and prune it from ``_prefill_queue`` cleanly."""
         ticket = self._active.pop(request_id, None)
         if ticket is not None:
             self._total_completed += 1
+        if self._prefill_queue:
+            self._prefill_queue = deque(
+                rid for rid in self._prefill_queue if rid != request_id and rid in self._active
+            )
         return ticket
+
+    def pool_metrics_snapshot(self, pool_id: str) -> tuple[int, int, int]:
+        """Return ``(inflight_requests, queue_depth, active_tokens)`` for ``pool_id``.
+
+        ``queue_depth`` counts queued prefill requests/chunks waiting behind the currently
+        executing prefill chunk (``0`` when idle or only one single-chunk request is running).
+        """
+        pool_tickets = [t for t in self._active.values() if t.pool_id == pool_id]
+        inflight = len(pool_tickets)
+        if inflight == 0:
+            return 0, 0, 0
+        prefill_chunks = sum(
+            len(t.remaining_prefill_chunks)
+            for t in pool_tickets
+            if not t.in_decode and t.remaining_prefill_chunks
+        )
+        queue_depth = max(0, prefill_chunks - 1) if prefill_chunks > 0 else 0
+        active_tokens = sum(t.prompt_tokens + t.decode_tokens_generated for t in pool_tickets)
+        return inflight, queue_depth, active_tokens
 
     def occupancy_snapshot(self) -> SchedulerOccupancy:
         """Return live micro-batch occupancy metrics."""

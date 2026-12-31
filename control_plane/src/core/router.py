@@ -32,6 +32,7 @@ from core.overflow_adapters import (
 from core.pii_firewall import PIIFirewall, PIIFirewallError, PIIVault, StreamingPIIUnmasker
 from core.state_machine import SpotStateMachine, WebhookAuthError, WebhookVerifier
 from core.telemetry_hub import ControlPlaneTelemetryHub, create_cp_telemetry_router
+from nki_box import __version__
 from nki_box.contracts.ir import (
     BlockStart,
     BlockStop,
@@ -520,7 +521,7 @@ def create_control_plane_app(
 
     app = FastAPI(
         title="NKI Magic Box External Control Plane (Layer 3A)",
-        version="0.1.0",
+        version=__version__,
     )
     app.state.control_plane = runtime
     app.include_router(create_cp_telemetry_router(telemetry, ws_interval_sec=ws_interval_sec))

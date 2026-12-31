@@ -13,7 +13,7 @@
   "containerDefinitions": [
     {
       "name": "control-plane",
-      "image": "ACCOUNT_ID.dkr.ecr.us-east-2.amazonaws.com/nki-magic-box-control-plane:latest",
+      "image": "ACCOUNT_ID.dkr.ecr.us-east-2.amazonaws.com/nki-magic-box-control-plane:v0.1.2-gate1",
       "essential": true,
       "portMappings": [
         {

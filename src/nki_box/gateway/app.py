@@ -5,13 +5,16 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
 import importlib
+import ipaddress
 import json
 import math
 import os
 import secrets
 import time
 import uuid
+from collections import OrderedDict
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,6 +24,8 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
+from nki_box import __version__
+from nki_box.agent.neuron_telemetry import NeuronTelemetryCollector
 from nki_box.contracts.hardware import ChipCoord, HardwareProfile, load_hardware_profile
 from nki_box.contracts.ir import (
     BlockStart,
@@ -387,6 +392,135 @@ def _deterministic_cpu_embedding(text: str, dim: int = 32) -> list[float]:
     return [round(v / norm, 6) for v in raw]
 
 
+class _PoolPrefixCacheTracker:
+    """Bounded per-pool prefix block hash tracker for live Prometheus hit-rate reporting."""
+
+    def __init__(self, *, block_bytes: int = 128, max_blocks_per_pool: int = 4096) -> None:
+        self._block_bytes = max(16, block_bytes)
+        self._max_blocks = max(64, max_blocks_per_pool)
+        self._blocks: dict[str, OrderedDict[str, None]] = {}
+        self._hits: dict[str, int] = {}
+        self._queries: dict[str, int] = {}
+
+    def _chained_blocks(self, text: str) -> list[str]:
+        raw = text.encode("utf-8")
+        if not raw:
+            return []
+        hashes: list[str] = []
+        parent = b""
+        for start in range(0, len(raw), self._block_bytes):
+            chunk = raw[start : start + self._block_bytes]
+            digest = hashlib.sha256(parent + chunk).digest()
+            hashes.append(digest[:16].hex())
+            parent = digest
+        return hashes
+
+    def record_prompt(self, pool_id: str, prompt_text: str) -> float:
+        """Record prefix block hits/misses for ``pool_id`` and return updated hit rate in [0, 1]."""
+        block_hashes = self._chained_blocks(prompt_text)
+        if not block_hashes:
+            return self.hit_rate(pool_id)
+
+        cache = self._blocks.setdefault(pool_id, OrderedDict())
+        hits = 0
+        for bh in block_hashes:
+            if bh in cache:
+                hits += 1
+                cache.move_to_end(bh)
+            else:
+                cache[bh] = None
+                if len(cache) > self._max_blocks:
+                    cache.popitem(last=False)
+
+        self._hits[pool_id] = self._hits.get(pool_id, 0) + hits
+        self._queries[pool_id] = self._queries.get(pool_id, 0) + len(block_hashes)
+        return self.hit_rate(pool_id)
+
+    def hit_rate(self, pool_id: str) -> float:
+        queries = self._queries.get(pool_id, 0)
+        if queries <= 0:
+            return 0.0
+        return min(1.0, max(0.0, self._hits.get(pool_id, 0) / float(queries)))
+
+
+def _extract_bearer_token(request: Request) -> str | None:
+    auth = (request.headers.get("Authorization") or "").strip()
+    if len(auth) > 7 and auth[:7].lower() == "bearer ":
+        token = auth[7:].strip()
+        return token or None
+    return None
+
+
+def _is_loopback_ip(raw_host: str) -> bool:
+    host = raw_host.strip().lower()
+    if not host:
+        return False
+    if host in ("localhost", "testclient"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _is_loopback_request(request: Request) -> bool:
+    forwarded_for = (request.headers.get("X-Forwarded-For") or "").strip()
+    if forwarded_for:
+        first_hop = forwarded_for.split(",", 1)[0].strip()
+        if not _is_loopback_ip(first_hop):
+            return False
+    if request.client is None:
+        return False
+    return _is_loopback_ip(request.client.host)
+
+
+def _compute_hmac_signature(raw_body: bytes, timestamp_unix: int, secret: str) -> str:
+    signing_input = f"{timestamp_unix}.".encode() + raw_body
+    digest = hmac.new(secret.encode("utf-8"), signing_input, hashlib.sha256).hexdigest()
+    return f"sha256={digest}"
+
+
+def _verify_hmac_headers(
+    request: Request,
+    raw_body: bytes,
+    secrets_list: list[str],
+    seen_nonces: dict[str, int],
+    *,
+    max_skew_sec: int = 300,
+) -> bool:
+    ts_header = (request.headers.get("X-NKI-Timestamp") or "").strip()
+    sig_header = (request.headers.get("X-NKI-Signature") or "").strip()
+    if not ts_header or not sig_header:
+        return False
+    try:
+        ts = int(ts_header)
+    except ValueError:
+        return False
+    now = int(time.time())
+    if abs(now - ts) > max_skew_sec:
+        return False
+    matched = any(
+        hmac.compare_digest(_compute_hmac_signature(raw_body, ts, secret), sig_header)
+        for secret in secrets_list
+        if secret
+    )
+    if not matched:
+        return False
+
+    cutoff = now - max_skew_sec
+    for k in [key for key, seen_ts in seen_nonces.items() if seen_ts < cutoff]:
+        del seen_nonces[k]
+    nonce_key = f"{ts}:{sig_header}"
+    if nonce_key in seen_nonces:
+        return False
+    seen_nonces[nonce_key] = ts
+    return True
+
+
+def _make_internal_request_id(client_request_id: str) -> str:
+    return f"{client_request_id}::{uuid.uuid4().hex[:12]}"
+
+
 @dataclass
 class GatewayRuntime:
     """Mutable runtime handle attached to ``app.state.gateway`` for ops & chaos tests."""
@@ -429,23 +563,48 @@ class GatewayRuntime:
 def create_gateway_app(
     stack: StackConfig,
     *,
-    mode: Literal["silicon", "sim"] = "sim",
+    mode: Literal["silicon", "sim", "simulate"] = "sim",
     backend_runner: BackendRunner | None = None,
     thinking_secret: str | None = None,
+    api_key: str | None = None,
+    pool_filter: str | None = None,
     static_dashboard_dir: Path | None = None,
     ws_interval_sec: float = 1.0,
     keepalive_interval_sec: float = 15.0,
     vaegis_onnx_path: str | Path | None = None,
 ) -> FastAPI:
     """Create the Dual-Protocol NKI Magic Box FastAPI Gateway application."""
+    resolved_mode: Literal["silicon", "sim"] = "sim" if mode in ("sim", "simulate") else "silicon"
+    if resolved_mode == "silicon" and backend_runner is None:
+        raise RuntimeError(
+            "create_gateway_app(mode='silicon') requires a real Neuron BackendRunner; "
+            "refusing to silently fall back to DeterministicSimRunner. "
+            "Pass mode='sim' (or `nki-box up --simulate`) for Gate-1 CPU dry-run."
+        )
+
     resolved_thinking_secret = (
         thinking_secret
         or os.environ.get(stack.control_plane.worker_token_env)
         or secrets.token_hex(32)
     )
-    plan = _resolve_plan(stack)
-    slices = _build_slice_summaries(plan, mode)
-    max_pp = max((pool.pp or 1) for pool in stack.pools)
+    hw_profile = load_hardware_profile(stack.hardware.instance_type)
+    full_plan = _resolve_plan(stack)
+
+    active_pools = list(stack.pools)
+    plan = full_plan
+    if pool_filter is not None:
+        matched_pools = [p for p in stack.pools if p.pool_id == pool_filter]
+        if not matched_pools:
+            available = ", ".join(p.pool_id for p in stack.pools)
+            raise ValueError(
+                f"Unknown pool_filter '{pool_filter}'. Configured pools: [{available}]"
+            )
+        active_pools = matched_pools
+        matched_slices = [slc for slc in full_plan.slices if slc.pool_id == pool_filter]
+        plan = full_plan.model_copy(update={"slices": matched_slices})
+
+    slices = _build_slice_summaries(plan, resolved_mode)
+    max_pp = max((pool.pp or 1) for pool in active_pools)
 
     scheduler = MicroBatchPipelineScheduler(
         pp_degree=max_pp,
@@ -459,8 +618,8 @@ def create_gateway_app(
         mailbox_buckets=list(stack.runtime.nki_comm_mailboxes),
     )
     semantic_router = SemanticRouter(
-        stack.pools,
-        enabled=stack.host_hub.semantic_router_enabled,
+        active_pools,
+        enabled=stack.host_hub.semantic_router_enabled and len(active_pools) > 1,
     )
     vaegis_guard = VAegisGuard(
         enabled=stack.host_hub.vaegis_guard_enabled,
@@ -470,6 +629,8 @@ def create_gateway_app(
     reranker = CPUReranker(enabled=stack.host_hub.cpu_reranker_enabled)
     metrics = GatewayMetrics()
     metrics.register_placement(plan)
+    prefix_cache = _PoolPrefixCacheTracker()
+    seen_drain_nonces: dict[str, int] = {}
 
     if (
         stack.hardware.spot_price_source == "override"
@@ -481,10 +642,14 @@ def create_gateway_app(
             hourly_rate_usd=stack.hardware.spot_price_override_usd_hr,
         )
 
-    runner: BackendRunner = backend_runner or DeterministicSimRunner(
-        thinking_secret=resolved_thinking_secret,
-        transport=transport.active_transport,
-    )
+    runner: BackendRunner
+    if backend_runner is not None:
+        runner = backend_runner
+    else:
+        runner = DeterministicSimRunner(
+            thinking_secret=resolved_thinking_secret,
+            transport=transport.active_transport,
+        )
 
     def _collect_plugin_metrics() -> list[CPUPluginMetric]:
         return [
@@ -493,20 +658,29 @@ def create_gateway_app(
             reranker.metric_snapshot(),
         ]
 
+    neuron_collector = NeuronTelemetryCollector(hardware_profile=hw_profile)
+    chip_provider = (
+        neuron_collector.collect
+        if (resolved_mode == "silicon" or neuron_collector.has_physical_silicon())
+        else None
+    )
+
     telemetry = GatewayTelemetryState(
         stack=stack,
         plan=plan,
         slices=slices,
-        mode=mode,
+        mode=resolved_mode,
         scheduler=scheduler,
         transport=transport,
         plugin_metrics_provider=_collect_plugin_metrics,
+        chip_telemetry_provider=chip_provider,
+        hardware_profile=hw_profile,
     )
 
     runtime = GatewayRuntime(
         stack=stack,
         plan=plan,
-        mode=mode,
+        mode=resolved_mode,
         scheduler=scheduler,
         transport=transport,
         semantic_router=semantic_router,
@@ -516,16 +690,115 @@ def create_gateway_app(
         telemetry=telemetry,
         runner=runner,
         thinking_secret=resolved_thinking_secret,
-        pools_by_id={p.pool_id: p for p in stack.pools},
+        pools_by_id={p.pool_id: p for p in active_pools},
     )
 
     app = FastAPI(
         title="NKI Magic Box Gateway",
-        version="0.1.0",
+        version=__version__,
         description="Dual-Protocol OpenAI + Anthropic Gateway for AWS Trainium",
     )
     app.state.gateway = runtime
     app.include_router(create_telemetry_router(telemetry, ws_interval_sec=ws_interval_sec))
+
+    def _resolve_expected_api_key() -> str:
+        if api_key is not None:
+            return api_key.strip()
+        return os.environ.get("NKI_BOX_API_KEY", "").strip()
+
+    def _enforce_api_key(request: Request) -> None:
+        expected = _resolve_expected_api_key()
+        if not expected:
+            return
+        provided = _extract_bearer_token(request) or (request.headers.get("x-api-key") or "").strip()
+        if not provided or not hmac.compare_digest(provided, expected):
+            raise HTTPException(
+                status_code=401,
+                detail={
+                    "error": {
+                        "type": "authentication_error",
+                        "message": "Invalid or missing API key (expected Authorization: Bearer or x-api-key).",
+                    }
+                },
+            )
+
+    def _enforce_drain_auth(request: Request, raw_body: bytes) -> None:
+        worker_token = os.environ.get(stack.control_plane.worker_token_env, "").strip()
+        drain_token = os.environ.get("NKI_BOX_DRAIN_TOKEN", "").strip()
+        configured_api_key = _resolve_expected_api_key()
+        internal_secrets = [tok for tok in (drain_token, worker_token) if tok]
+
+        if internal_secrets:
+            if _verify_hmac_headers(request, raw_body, internal_secrets, seen_drain_nonces):
+                return
+            header_tok = (request.headers.get("X-Internal-Token") or "").strip()
+            bearer_tok = _extract_bearer_token(request) or ""
+            accepted_plain = list(internal_secrets)
+            if configured_api_key:
+                accepted_plain.append(configured_api_key)
+            for candidate in (header_tok, bearer_tok):
+                if candidate and any(hmac.compare_digest(candidate, s) for s in accepted_plain):
+                    return
+            raise HTTPException(
+                status_code=401,
+                detail={
+                    "error": {
+                        "type": "unauthorized_internal_drain",
+                        "message": "Valid HMAC signature, X-Internal-Token, or Bearer token required for /internal/drain.",
+                    }
+                },
+            )
+
+        if configured_api_key:
+            header_tok = (request.headers.get("X-Internal-Token") or "").strip()
+            bearer_tok = _extract_bearer_token(request) or ""
+            x_api_key = (request.headers.get("x-api-key") or "").strip()
+            for candidate in (header_tok, bearer_tok, x_api_key):
+                if candidate and hmac.compare_digest(candidate, configured_api_key):
+                    return
+            raise HTTPException(
+                status_code=401,
+                detail={
+                    "error": {
+                        "type": "unauthorized_internal_drain",
+                        "message": "Valid internal token or API key required for /internal/drain.",
+                    }
+                },
+            )
+
+        # Fail closed against remote DoS when no internal token is configured.
+        if not _is_loopback_request(request):
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "error": {
+                        "type": "forbidden_remote_drain",
+                        "message": (
+                            "Non-loopback /internal/drain rejected while no internal token is configured. "
+                            "Set NKI_BOX_DRAIN_TOKEN or NKI_BOX_WORKER_TOKEN."
+                        ),
+                    }
+                },
+            )
+
+    def _sync_pool_mesh_metrics(pool_id: str) -> None:
+        pool_cfg = runtime.pools_by_id.get(pool_id)
+        if pool_cfg is None:
+            return
+        inflight, queue_depth, active_tokens = scheduler.pool_metrics_snapshot(pool_id)
+        kv_capacity_tokens = max(pool_cfg.max_seq_len, 1) * max(pool_cfg.dp, 1)
+        kv_util = min(1.0, max(0.0, active_tokens / float(kv_capacity_tokens)))
+        metrics.update_pool_runtime_metrics(
+            pool_id=pool_id,
+            inflight=inflight,
+            queue_depth=queue_depth,
+            kv_utilization=kv_util,
+            prefix_cache_hit_rate=prefix_cache.hit_rate(pool_id),
+        )
+
+    def _sync_all_mesh_metrics() -> None:
+        for pid in runtime.pools_by_id:
+            _sync_pool_mesh_metrics(pid)
 
     def _build_headers(
         request_id: str,
@@ -535,8 +808,8 @@ def create_gateway_app(
         kernel_engine: str | None = None,
         failover_reason: str = "none",
     ) -> dict[str, str]:
-        resolved_backend = backend or ("trn2-sim" if mode == "sim" else "trn2-local")
-        resolved_engine = kernel_engine or ("cpu-sim" if mode == "sim" else "nki-native")
+        resolved_backend = backend or ("trn2-sim" if resolved_mode == "sim" else "trn2-local")
+        resolved_engine = kernel_engine or ("cpu-sim" if resolved_mode == "sim" else "nki-native")
         pool_transport = (
             transport.active_transport.value if (pool.pp or 1) > 1 else PPTransportKind.NONE.value
         )
@@ -549,13 +822,14 @@ def create_gateway_app(
             kernel_engine=resolved_engine,
             failover_reason=failover_reason,
         ).to_dict()
-        if mode == "sim":
+        if resolved_mode == "sim":
             hdrs["X-NKI-Simulation-Label"] = SIMULATION_LABEL
         return hdrs
 
     def _prepare_request(
         canonical: CanonicalInferenceRequest,
         *,
+        scheduler_request_id: str,
         capability_hint: str | None = None,
     ) -> PoolConfig:
         # 1. Host CPU VAegis-Guard safety check (0 GiB HBM3e)
@@ -588,7 +862,7 @@ def create_gateway_app(
         # 3. Micro-batch admission check (rejects new admissions during Spot drain!)
         prompt_tokens = _estimate_prompt_tokens(canonical)
         try:
-            scheduler.admit(canonical.request_id, prompt_tokens, pool.pool_id)
+            scheduler.admit(scheduler_request_id, prompt_tokens, pool.pool_id)
         except DrainRejectError as exc:
             raise HTTPException(
                 status_code=503,
@@ -610,17 +884,22 @@ def create_gateway_app(
                 },
             ) from exc
 
+        prompt_material = "\n".join([*canonical.system_blocks, user_text])
+        prefix_cache.record_prompt(pool.pool_id, prompt_material)
+        _sync_pool_mesh_metrics(pool.pool_id)
         return pool
 
     async def _instrumented_stream(
         canonical: CanonicalInferenceRequest,
         pool: PoolConfig,
+        *,
+        scheduler_request_id: str,
     ) -> AsyncIterator[CanonicalStreamChunk]:
         t_start = time.perf_counter()
         first_token_ts: float | None = None
         output_tokens = 0
         input_tokens = _estimate_prompt_tokens(canonical)
-        backend_name = "trn2-sim" if mode == "sim" else "trn2-local"
+        backend_name = "trn2-sim" if resolved_mode == "sim" else "trn2-local"
 
         try:
             async for chunk in runner.stream(canonical, pool):
@@ -635,7 +914,8 @@ def create_gateway_app(
                     output_tokens = chunk.usage.output_tokens
                 yield chunk
         finally:
-            scheduler.complete(canonical.request_id)
+            scheduler.complete(scheduler_request_id)
+            _sync_pool_mesh_metrics(pool.pool_id)
             t_end = time.perf_counter()
             ttft_ms = ((first_token_ts - t_start) * 1000.0) if first_token_ts is not None else None
             tpot_ms: float | None = None
@@ -664,20 +944,20 @@ def create_gateway_app(
     async def health() -> dict[str, Any]:
         return {
             "status": "ok",
-            "mode": mode,
-            "simulation": mode == "sim",
-            "label": SIMULATION_LABEL if mode == "sim" else "SILICON",
+            "mode": resolved_mode,
+            "simulation": resolved_mode == "sim",
+            "label": SIMULATION_LABEL if resolved_mode == "sim" else "SILICON",
             "spot_state": telemetry.spot_state.value,
             "preset": stack.metadata.preset.value,
             "dashboard_built": dashboard_built,
-            "silicon_metrics_available": mode != "sim",
+            "silicon_metrics_available": resolved_mode != "sim",
         }
 
     @app.get("/healthz")
     async def healthz() -> dict[str, str]:
         return {
             "status": "ok",
-            "mode": mode,
+            "mode": resolved_mode,
             "spot_state": telemetry.spot_state.value,
         }
 
@@ -697,7 +977,7 @@ def create_gateway_app(
             status_code=200,
             content={
                 "status": "ready",
-                "mode": mode,
+                "mode": resolved_mode,
                 "spot_state": telemetry.spot_state.value,
                 "in_flight_requests": scheduler.in_flight_count,
             },
@@ -705,10 +985,16 @@ def create_gateway_app(
 
     @app.post("/internal/drain")
     async def trigger_drain(request: Request) -> dict[str, Any]:
-        body: dict[str, Any] = {}
         raw = await request.body()
+        _enforce_drain_auth(request, raw)
+        body: dict[str, Any] = {}
         if raw:
-            body = json.loads(raw)
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    body = parsed
+            except json.JSONDecodeError as exc:
+                raise HTTPException(status_code=400, detail=f"Malformed JSON body: {exc}") from exc
         timeout = int(body.get("drain_timeout_sec", stack.control_plane.drain_timeout_sec))
         runtime.begin_drain(timeout)
         return {
@@ -720,16 +1006,18 @@ def create_gateway_app(
 
     @app.get("/metrics")
     async def prometheus_metrics() -> Response:
+        _sync_all_mesh_metrics()
         body, content_type = metrics.render_prometheus()
         return Response(content=body, media_type=content_type)
 
     @app.get("/v1/models")
-    async def list_models() -> dict[str, Any]:
+    async def list_models(request: Request) -> dict[str, Any]:
+        _enforce_api_key(request)
         now = int(time.time())
         data: list[dict[str, Any]] = [
             {"id": "auto", "object": "model", "created": now, "owned_by": "nki-magic-box"}
         ]
-        for pool in stack.pools:
+        for pool in active_pools:
             data.append(
                 {
                     "id": pool.model_id,
@@ -742,19 +1030,21 @@ def create_gateway_app(
 
     @app.post("/v1/chat/completions")
     async def openai_chat_completions(request: Request) -> Response:
+        _enforce_api_key(request)
         payload = await request.json()
-        request_id = request.headers.get("X-Request-Id") or uuid.uuid4().hex
+        request_id = (request.headers.get("X-Request-Id") or "").strip() or uuid.uuid4().hex
+        scheduler_req_id = _make_internal_request_id(request_id)
         try:
             canonical = parse_openai_chat_request(payload, request_id)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        pool = _prepare_request(canonical)
+        pool = _prepare_request(canonical, scheduler_request_id=scheduler_req_id)
         headers = _build_headers(request_id, pool)
 
         if canonical.stream:
             sse_iter = stream_openai_chat_sse(
-                _instrumented_stream(canonical, pool),
+                _instrumented_stream(canonical, pool, scheduler_request_id=scheduler_req_id),
                 canonical,
                 resolved_model=pool.model_id,
                 keepalive_interval_sec=keepalive_interval_sec,
@@ -766,26 +1056,30 @@ def create_gateway_app(
             )
 
         collected: list[CanonicalStreamChunk] = []
-        async for chunk in _instrumented_stream(canonical, pool):
+        async for chunk in _instrumented_stream(
+            canonical, pool, scheduler_request_id=scheduler_req_id
+        ):
             collected.append(chunk)
         body = chunks_to_openai_chat_response(collected, canonical, resolved_model=pool.model_id)
         return JSONResponse(content=body, headers=headers)
 
     @app.post("/v1/completions")
     async def openai_completions(request: Request) -> Response:
+        _enforce_api_key(request)
         payload = await request.json()
-        request_id = request.headers.get("X-Request-Id") or uuid.uuid4().hex
+        request_id = (request.headers.get("X-Request-Id") or "").strip() or uuid.uuid4().hex
+        scheduler_req_id = _make_internal_request_id(request_id)
         try:
             canonical = parse_openai_completion_request(payload, request_id)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        pool = _prepare_request(canonical)
+        pool = _prepare_request(canonical, scheduler_request_id=scheduler_req_id)
         headers = _build_headers(request_id, pool)
 
         if canonical.stream:
             sse_iter = stream_openai_completion_sse(
-                _instrumented_stream(canonical, pool),
+                _instrumented_stream(canonical, pool, scheduler_request_id=scheduler_req_id),
                 canonical,
                 resolved_model=pool.model_id,
                 keepalive_interval_sec=keepalive_interval_sec,
@@ -797,7 +1091,9 @@ def create_gateway_app(
             )
 
         collected: list[CanonicalStreamChunk] = []
-        async for chunk in _instrumented_stream(canonical, pool):
+        async for chunk in _instrumented_stream(
+            canonical, pool, scheduler_request_id=scheduler_req_id
+        ):
             collected.append(chunk)
         body = chunks_to_openai_completion_response(
             collected,
@@ -808,8 +1104,10 @@ def create_gateway_app(
 
     @app.post("/v1/embeddings")
     async def openai_embeddings(request: Request) -> Response:
+        _enforce_api_key(request)
         payload = await request.json()
-        request_id = request.headers.get("X-Request-Id") or uuid.uuid4().hex
+        request_id = (request.headers.get("X-Request-Id") or "").strip() or uuid.uuid4().hex
+        scheduler_req_id = _make_internal_request_id(request_id)
         try:
             emb_req = parse_openai_embeddings_request(payload)
         except ValueError as exc:
@@ -819,7 +1117,11 @@ def create_gateway_app(
             {"model": emb_req.model, "prompt": "\n".join(emb_req.inputs)},
             request_id,
         )
-        pool = _prepare_request(dummy_canonical, capability_hint="embeddings")
+        pool = _prepare_request(
+            dummy_canonical,
+            scheduler_request_id=scheduler_req_id,
+            capability_hint="embeddings",
+        )
         try:
             vectors = [_deterministic_cpu_embedding(text) for text in emb_req.inputs]
             prompt_tokens = sum(max(1, math.ceil(len(t) / 4)) for t in emb_req.inputs)
@@ -828,10 +1130,11 @@ def create_gateway_app(
                 model_id=pool.model_id,
                 input_tokens=prompt_tokens,
                 output_tokens=0,
-                backend="trn2-sim" if mode == "sim" else "trn2-local",
+                backend="trn2-sim" if resolved_mode == "sim" else "trn2-local",
             )
         finally:
-            scheduler.complete(request_id)
+            scheduler.complete(scheduler_req_id)
+            _sync_pool_mesh_metrics(pool.pool_id)
 
         headers = _build_headers(request_id, pool)
         body = build_openai_embeddings_response(
@@ -843,8 +1146,10 @@ def create_gateway_app(
 
     @app.post("/v1/messages")
     async def anthropic_messages(request: Request) -> Response:
+        _enforce_api_key(request)
         payload = await request.json()
-        request_id = request.headers.get("X-Request-Id") or uuid.uuid4().hex
+        request_id = (request.headers.get("X-Request-Id") or "").strip() or uuid.uuid4().hex
+        scheduler_req_id = _make_internal_request_id(request_id)
         try:
             canonical = parse_anthropic_messages_request(
                 payload,
@@ -854,12 +1159,12 @@ def create_gateway_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        pool = _prepare_request(canonical)
+        pool = _prepare_request(canonical, scheduler_request_id=scheduler_req_id)
         headers = _build_headers(request_id, pool)
 
         if canonical.stream:
             sse_iter = stream_anthropic_messages_sse(
-                _instrumented_stream(canonical, pool),
+                _instrumented_stream(canonical, pool, scheduler_request_id=scheduler_req_id),
                 canonical,
                 thinking_secret=resolved_thinking_secret,
                 resolved_model=pool.model_id,
@@ -872,7 +1177,9 @@ def create_gateway_app(
             )
 
         collected: list[CanonicalStreamChunk] = []
-        async for chunk in _instrumented_stream(canonical, pool):
+        async for chunk in _instrumented_stream(
+            canonical, pool, scheduler_request_id=scheduler_req_id
+        ):
             collected.append(chunk)
         body = chunks_to_anthropic_message_response(
             collected,
@@ -884,6 +1191,7 @@ def create_gateway_app(
 
     @app.post("/v1/messages/count_tokens")
     async def anthropic_count_tokens(request: Request) -> dict[str, int]:
+        _enforce_api_key(request)
         payload = await request.json()
         return {"input_tokens": estimate_anthropic_input_tokens(payload)}
 
@@ -904,7 +1212,7 @@ def create_gateway_app(
             banner = (
                 f"<p><strong>{SIMULATION_LABEL}</strong> — CPU dry-run active ($0 AWS cost). "
                 "Silicon throughput, TTFT, TPOT, and thermals remain unmeasured (null).</p>"
-                if mode == "sim"
+                if resolved_mode == "sim"
                 else "<p><strong>NKI Magic Box Gateway</strong> — Silicon mode active.</p>"
             )
             html = (
@@ -915,7 +1223,7 @@ def create_gateway_app(
                 "code{background:#e4e4e7;padding:2px 6px;border-radius:4px;font-size:13px}"
                 ".badge{display:inline-block;padding:4px 10px;border-radius:999px;"
                 "background:#fef3c7;color:#92400e;font-weight:600;font-size:12px}</style></head><body>"
-                f"<span class='badge'>{SIMULATION_LABEL if mode == 'sim' else 'SILICON'}</span>"
+                f"<span class='badge'>{SIMULATION_LABEL if resolved_mode == 'sim' else 'SILICON'}</span>"
                 "<h1>NKI Magic Box — Unified API Gateway &amp; Dashboard</h1>"
                 f"{banner}"
                 "<p>Static Web Dashboard assets were not found at <code>dashboard/dist/index.html</code>. "

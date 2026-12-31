@@ -28,6 +28,21 @@ from nki_box.kernels.mxfp4.format_ocp import (
 from nki_box.kernels.nkilib_adapter import NkilibProbeResult, resolve_nkilib_callable
 
 MXFP8_EMAX = 8  # Largest power-of-two in FP8 E4M3FN is 2^8 = 256.0 (max finite = 448.0).
+# Trainium2 NeuronCore-v3 `nl.float8_e4m3` hardware maximum finite magnitude (IEEE/trn2 exponent max).
+TRN2_FP8_E4M3_MAX = 240.0
+
+
+def validate_rmsnorm_quant_shapes(num_rows: int, hidden: int) -> tuple[int, int]:
+    """Validate `(num_rows, hidden)` tiling preconditions so no trailing rows are silently truncated."""
+    if num_rows <= 0 or hidden <= 0:
+        raise ValueError(f"Expected positive (num_rows, hidden), got ({num_rows}, {hidden})")
+    p_max = min(num_rows, 128)
+    if num_rows % p_max != 0:
+        raise ValueError(
+            f"num_rows ({num_rows}) must be divisible by partition tile p_max ({p_max}) "
+            "to prevent silent trailing-row truncation."
+        )
+    return p_max, num_rows // p_max
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,8 +63,9 @@ def reference_fused_rmsnorm_quant(
     eps: float = 1e-6,
     mode: Literal["fp8_e4m3", "mxfp8"] = "fp8_e4m3",
     block_size: int = OCP_MXFP4_BLOCK_SIZE,
+    fp8_max: float = TRN2_FP8_E4M3_MAX,
 ) -> FusedRmsNormQuantOutput:
-    """Exact NumPy golden oracle for fused RMSNorm + dynamic FP8 (`e4m3fn`) or block-32 MXFP8.
+    """Exact NumPy golden oracle for fused RMSNorm + dynamic FP8 (`trn2` `240.0` ceiling) or block-32 MXFP8.
 
     Args:
         x: Activation tensor `[..., H]`.
@@ -57,6 +73,8 @@ def reference_fused_rmsnorm_quant(
         eps: Variance epsilon for numerical stability.
         mode: `"fp8_e4m3"` (per-row FP32 scale) or `"mxfp8"` (block-32 E8M0 shared scales).
         block_size: Block length along last axis for `"mxfp8"` (default 32).
+        fp8_max: Maximum representable FP8 magnitude (defaults to `TRN2_FP8_E4M3_MAX = 240.0`
+            matching Trainium2 `nl.float8_e4m3` hardware).
     """
     x64 = np.asarray(x, dtype=np.float64)
     w64 = np.asarray(weight, dtype=np.float64)
@@ -68,7 +86,7 @@ def reference_fused_rmsnorm_quant(
     norm_f32 = norm_f64.astype(np.float32)
 
     if mode == "fp8_e4m3":
-        fp8_res = quantize_fp8_e4m3fn(norm_f64, scale_axis=(-1,))
+        fp8_res = quantize_fp8_e4m3fn(norm_f64, scale_axis=(-1,), max_val=fp8_max)
         deq_f32 = dequantize_fp8_e4m3fn(fp8_res)
         return FusedRmsNormQuantOutput(
             quantized_u8=fp8_res.data_u8,
@@ -176,7 +194,16 @@ def _define_fused_rmsnorm_quant_nki_kernel(
     ) -> tuple[Any, Any]:
         """Fused RMSNorm + per-row dynamic FP8 quantization completely inside SBUF (NKI 0.8.1)."""
         num_rows, hidden = x_hbm.shape
+        if num_rows <= 0 or hidden <= 0:
+            raise ValueError(
+                f"Expected positive shape (num_rows, hidden), got ({num_rows}, {hidden})"
+            )
         p_max = min(num_rows, 128)
+        if num_rows % p_max != 0:
+            raise ValueError(
+                f"num_rows ({num_rows}) must be divisible by partition tile p_max ({p_max}) "
+                "to prevent silent trailing-row truncation."
+            )
         num_tiles = num_rows // p_max
 
         q_out_hbm = nl.ndarray((num_rows, hidden), dtype=nl.float32, buffer=nl.shared_hbm)
@@ -186,7 +213,8 @@ def _define_fused_rmsnorm_quant_nki_kernel(
         nisa.dma_copy(dst=w_sb, src=weight_rep_hbm[0:p_max, 0:hidden])
 
         inv_hidden = 1.0 / float(hidden)
-        inv_fp8_max = 1.0 / float(FP8_E4M3FN_MAX)
+        fp8_max = float(TRN2_FP8_E4M3_MAX)
+        inv_fp8_max = 1.0 / fp8_max
 
         for tile_idx in range(num_tiles):
             row_off = tile_idx * p_max
@@ -236,8 +264,14 @@ def _define_fused_rmsnorm_quant_nki_kernel(
             scaled_sb = nl.ndarray((p_max, hidden), dtype=nl.float32, buffer=nl.sbuf)
             nisa.tensor_scalar(dst=scaled_sb, data=norm_sb, op0=nl.multiply, operand0=inv_scale)
 
+            # Clamp explicitly into [-240.0, 240.0] before nl.float8_e4m3 cast to avoid Trn2 NaN/overflow
+            clamped_hi = nl.ndarray((p_max, hidden), dtype=nl.float32, buffer=nl.sbuf)
+            nisa.tensor_scalar(dst=clamped_hi, data=scaled_sb, op0=nl.minimum, operand0=fp8_max)
+            clamped_sb = nl.ndarray((p_max, hidden), dtype=nl.float32, buffer=nl.sbuf)
+            nisa.tensor_scalar(dst=clamped_sb, data=clamped_hi, op0=nl.maximum, operand0=-fp8_max)
+
             q_fp8_sb = nl.ndarray((p_max, hidden), dtype=nl.float8_e4m3, buffer=nl.sbuf)
-            nisa.tensor_copy(dst=q_fp8_sb, src=scaled_sb)
+            nisa.tensor_copy(dst=q_fp8_sb, src=clamped_sb)
             q_f32_sb = nl.ndarray((p_max, hidden), dtype=nl.float32, buffer=nl.sbuf)
             nisa.tensor_copy(dst=q_f32_sb, src=q_fp8_sb)
 
@@ -273,6 +307,10 @@ def simulate_fused_rmsnorm_quant(
     allocator_mode: AllocatorMode = AllocatorMode.COLORING,
 ) -> tuple[NDArray[Any], NDArray[np.float32]]:
     """Run real `nki.simulate` for `fused_rmsnorm_quant_nki`. Requires official NKI SDK."""
+    if x.ndim != 2 or weight.ndim != 1 or x.shape[1] != weight.size:
+        raise ValueError(f"Expected x[num_rows, H] and weight[H], got x={x.shape}, w={weight.shape}")
+    p_max, _ = validate_rmsnorm_quant_shapes(x.shape[0], x.shape[1])
+
     kernel = get_fused_rmsnorm_quant_nki_kernel(allocator_mode)
     if not is_nki_sdk_available() or kernel is None:
         raise RuntimeError(
@@ -280,7 +318,6 @@ def simulate_fused_rmsnorm_quant(
         )
     nki = importlib.import_module("nki")
 
-    p_max = min(x.shape[0], 128)
     w_rep = np.broadcast_to(weight.astype(np.float32)[None, :], (p_max, weight.size)).copy()
     sim_fn = nki.simulate(kernel)
     q_out, scales = sim_fn(np.ascontiguousarray(x.astype(np.float32)), w_rep, float(eps))

@@ -33,7 +33,12 @@ def _check_i1_pow2_groups(plan: PlacementPlan) -> bool:
                 return False
             if len(set(group)) != len(group):
                 return False
-            if set(group) != set(stage.lnc_ids):
+            stage_lnc_set = set(stage.lnc_ids)
+            if not set(group).issubset(stage_lnc_set):
+                return False
+            if len(stage_lnc_set) != slc.tp_degree and (
+                len(stage_lnc_set) != slc.tp_degree * slc.dp_degree
+            ):
                 return False
     return True
 

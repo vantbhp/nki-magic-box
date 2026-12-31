@@ -269,10 +269,42 @@ resource "aws_security_group" "trn2_node" {
 
   # Strictly ZERO inbound port 22 SSH rules. All operator access uses AWS SSM Session Manager.
   egress {
-    description = "Outbound HTTPS for SSM, S3 VPC Endpoint, and Neuron apt/pip mirrors"
+    description = "Outbound HTTPS for SSM, S3 VPC Endpoint, HuggingFace, and Neuron apt/pip mirrors"
     from_port   = 443
     to_port     = 443
     protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  egress {
+    description = "Outbound HTTP for Ubuntu apt archive mirrors"
+    from_port   = 80
+    to_port     = 80
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  egress {
+    description = "Outbound UDP DNS to VPC Resolver and AWS Link-Local DNS"
+    from_port   = 53
+    to_port     = 53
+    protocol    = "udp"
+    cidr_blocks = [var.vpc_cidr, "169.254.169.253/32"]
+  }
+
+  egress {
+    description = "Outbound TCP DNS to VPC Resolver and AWS Link-Local DNS"
+    from_port   = 53
+    to_port     = 53
+    protocol    = "tcp"
+    cidr_blocks = [var.vpc_cidr, "169.254.169.253/32"]
+  }
+
+  egress {
+    description = "Outbound UDP NTP for Amazon Time Sync Service and clock discipline"
+    from_port   = 123
+    to_port     = 123
+    protocol    = "udp"
     cidr_blocks = ["0.0.0.0/0"]
   }
 }
@@ -382,6 +414,26 @@ resource "aws_cloudwatch_log_group" "spot_itn" {
   retention_in_days = 14
 }
 
+data "aws_iam_policy_document" "spot_itn_logs_policy" {
+  statement {
+    sid = "AllowEventBridgeSpotITNLogDelivery"
+    actions = [
+      "logs:CreateLogStream",
+      "logs:PutLogEvents",
+    ]
+    principals {
+      type        = "Service"
+      identifiers = ["events.amazonaws.com"]
+    }
+    resources = ["${aws_cloudwatch_log_group.spot_itn.arn}:*"]
+  }
+}
+
+resource "aws_cloudwatch_log_resource_policy" "spot_itn_events" {
+  policy_name     = "${var.project_name}-${var.environment}-spot-itn-events"
+  policy_document = data.aws_iam_policy_document.spot_itn_logs_policy.json
+}
+
 resource "aws_cloudwatch_event_rule" "spot_itn" {
   name        = "${var.project_name}-${var.environment}-spot-itn"
   description = "Captures EC2 Spot Instance Interruption Warnings and Rebalance Recommendations."
@@ -395,7 +447,8 @@ resource "aws_cloudwatch_event_rule" "spot_itn" {
 }
 
 resource "aws_cloudwatch_event_target" "spot_itn_logs" {
-  rule      = aws_cloudwatch_event_rule.spot_itn.name
-  target_id = "SpotITNCloudWatchLogs"
-  arn       = aws_cloudwatch_log_group.spot_itn.arn
+  rule       = aws_cloudwatch_event_rule.spot_itn.name
+  target_id  = "SpotITNCloudWatchLogs"
+  arn        = aws_cloudwatch_log_group.spot_itn.arn
+  depends_on = [aws_cloudwatch_log_resource_policy.spot_itn_events]
 }

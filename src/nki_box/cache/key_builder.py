@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.metadata
 import math
 from collections.abc import Mapping, Sequence
 from typing import Any, Literal
@@ -178,6 +179,29 @@ def _default_mailbox_tiers() -> list[StaticMailboxBucket]:
     return ["1MB", "8MB", "32MB"]
 
 
+def _detect_neuron_compiler_version(default: str = "2.29.0") -> str:
+    """Return installed `neuronx-cc` package version when available, else current Gate-1 baseline."""
+    for pkg in ("neuronx-cc", "neuronxcc"):
+        try:
+            ver = importlib.metadata.version(pkg).strip()
+            if ver:
+                return ver
+        except importlib.metadata.PackageNotFoundError:
+            continue
+    return default
+
+
+def _detect_nki_sdk_version(default: str = "0.8.1") -> str:
+    """Return installed `nki` package version when available, else current Gate-1 baseline."""
+    try:
+        ver = importlib.metadata.version("nki").strip()
+        if ver:
+            return ver
+    except importlib.metadata.PackageNotFoundError:
+        pass
+    return default
+
+
 class NeffCacheDescriptor(BaseModel):
     """Semantic descriptor uniquely identifying a compiled `.neff` artifact set."""
 
@@ -197,8 +221,8 @@ class NeffCacheDescriptor(BaseModel):
     kv_cache_dtype: Literal["float8_e4m3fn", "bfloat16"] = "float8_e4m3fn"
     context_buckets: list[int] = Field(default_factory=lambda: [512, 1024, 2048, 4096, 8192])
     decode_buckets: list[int] = Field(default_factory=lambda: [512, 1024, 2048, 4096, 8192])
-    neuron_compiler_version: str = "2.22.0"
-    nki_sdk_version: str = "0.3.0"
+    neuron_compiler_version: str = Field(default_factory=_detect_neuron_compiler_version)
+    nki_sdk_version: str = Field(default_factory=_detect_nki_sdk_version)
     compiler_flags: list[str] = Field(default_factory=list)
 
     def semantic_payload(self) -> dict[str, Any]:

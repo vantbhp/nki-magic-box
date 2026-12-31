@@ -151,20 +151,36 @@ def _build_slice(
     min_microbatches: int = 1,
     dp_degree: int = 1,
     cp_degree: CPDegree = 1,
+    tp_degree_override: int | None = None,
 ) -> SliceAllocation:
     pp_degree = len(stage_chip_groups)
     if pp_degree < 1:
         raise ValueError(f"Slice '{slice_id}' must contain at least one stage")
 
     first_stage_chips = stage_chip_groups[0]
-    tp_degree = _as_tp_degree(len(first_stage_chips) * hw.lncs_per_chip)
+    stage_lnc_count = len(first_stage_chips) * hw.lncs_per_chip
     for idx, grp in enumerate(stage_chip_groups):
-        stage_tp = len(grp) * hw.lncs_per_chip
-        if stage_tp != tp_degree:
+        grp_lncs = len(grp) * hw.lncs_per_chip
+        if grp_lncs != stage_lnc_count:
             raise ValueError(
-                f"Inconsistent TP across stages in slice '{slice_id}': "
-                f"stage 0 has {tp_degree}, stage {idx} has {stage_tp}"
+                f"Inconsistent LNC count across stages in slice '{slice_id}': "
+                f"stage 0 has {stage_lnc_count}, stage {idx} has {grp_lncs}"
             )
+
+    if tp_degree_override is not None:
+        tp_degree = _as_tp_degree(tp_degree_override)
+        if tp_degree > stage_lnc_count or stage_lnc_count % tp_degree != 0:
+            raise ValueError(
+                f"Requested tp_degree={tp_degree} does not divide stage LNC count "
+                f"{stage_lnc_count} for slice '{slice_id}'"
+            )
+        if tp_degree != stage_lnc_count and tp_degree * dp_degree != stage_lnc_count:
+            raise ValueError(
+                f"Intra-slice DP requires tp*dp == stage LNCs ({stage_lnc_count}), "
+                f"got tp={tp_degree}, dp={dp_degree} for slice '{slice_id}'"
+            )
+    else:
+        tp_degree = _as_tp_degree(stage_lnc_count)
 
     layer_spans = partition_layers_dp(model.num_hidden_layers, pp_degree)
     stage_lnc_lists = [chips_to_lnc_ids(grp, hw.lncs_per_chip) for grp in stage_chip_groups]
@@ -195,7 +211,7 @@ def _build_slice(
                 chips=list(chips),
                 lnc_ids=lnc_ids,
                 visible_cores_env=format_visible_cores(lnc_ids),
-                tp_replica_group=list(lnc_ids),
+                tp_replica_group=list(lnc_ids[:tp_degree]),
                 layer_start=l_start,
                 layer_end=l_end,
                 has_embed=has_embed,
@@ -296,6 +312,7 @@ def _solve_canonical_10_4_2(
     models: Sequence[ModelMetadata],
     transport: PPTransportKind,
     pool_ids: tuple[str, str, str] = ("pool_a", "pool_b", "pool_c"),
+    pool_c_tp: int | None = None,
     pool_c_dp: int = 1,
     mailbox_buckets: list[StaticMailboxBucket] | None = None,
     min_microbatches: int = 5,
@@ -328,11 +345,12 @@ def _solve_canonical_10_4_2(
     )
 
     slices: list[SliceAllocation] = [slice_a, slice_b]
-    if pool_c_dp == 2:
+    pool_c_total_lncs = len(_CANONICAL_POOL_C_CHIPS) * hw.lncs_per_chip
+    if pool_c_dp == 2 and (pool_c_tp is None or pool_c_tp == hw.lncs_per_chip):
         for dp_idx, chip in enumerate(_CANONICAL_POOL_C_CHIPS):
             slices.append(
                 _build_slice(
-                    slice_id=f"{pool_ids[2]}_dp{dp_idx}_tp4",
+                    slice_id=f"{pool_ids[2]}_dp{dp_idx}_tp{hw.lncs_per_chip}",
                     pool_id=pool_ids[2],
                     pool_role=PoolRole.SHARED_ACCEL_SANDBOX,
                     model=model_c,
@@ -341,10 +359,52 @@ def _solve_canonical_10_4_2(
                     dp_degree=2,
                 )
             )
+    elif pool_c_dp > 1:
+        if pool_c_total_lncs % pool_c_dp != 0:
+            raise ValueError(
+                f"Pool C on {len(_CANONICAL_POOL_C_CHIPS)} chips ({pool_c_total_lncs} LNCs) "
+                f"cannot evenly divide dp={pool_c_dp}"
+            )
+        effective_tp = pool_c_tp if pool_c_tp is not None else (pool_c_total_lncs // pool_c_dp)
+        if effective_tp * pool_c_dp != pool_c_total_lncs:
+            raise ValueError(
+                f"Pool C parallelism mismatch on {pool_c_total_lncs} LNCs: "
+                f"tp={effective_tp} * dp={pool_c_dp} != {pool_c_total_lncs}"
+            )
+        slices.append(
+            _build_slice(
+                slice_id=f"{pool_ids[2]}_row1e_tp{effective_tp}_dp{pool_c_dp}",
+                pool_id=pool_ids[2],
+                pool_role=PoolRole.SHARED_ACCEL_SANDBOX,
+                model=model_c,
+                stage_chip_groups=(_CANONICAL_POOL_C_CHIPS,),
+                hw=hw,
+                dp_degree=pool_c_dp,
+                tp_degree_override=effective_tp,
+            )
+        )
+    elif pool_c_tp is not None and pool_c_tp != pool_c_total_lncs:
+        if pool_c_total_lncs % pool_c_tp != 0:
+            raise ValueError(
+                f"Pool C on {pool_c_total_lncs} LNCs cannot satisfy tp={pool_c_tp}"
+            )
+        inferred_dp = pool_c_total_lncs // pool_c_tp
+        slices.append(
+            _build_slice(
+                slice_id=f"{pool_ids[2]}_row1e_tp{pool_c_tp}_dp{inferred_dp}",
+                pool_id=pool_ids[2],
+                pool_role=PoolRole.SHARED_ACCEL_SANDBOX,
+                model=model_c,
+                stage_chip_groups=(_CANONICAL_POOL_C_CHIPS,),
+                hw=hw,
+                dp_degree=inferred_dp,
+                tp_degree_override=pool_c_tp,
+            )
+        )
     else:
         slices.append(
             _build_slice(
-                slice_id=f"{pool_ids[2]}_row1e_tp8",
+                slice_id=f"{pool_ids[2]}_row1e_tp{pool_c_total_lncs}",
                 pool_id=pool_ids[2],
                 pool_role=PoolRole.SHARED_ACCEL_SANDBOX,
                 model=model_c,
@@ -741,6 +801,23 @@ def _solve_flex_multi_flagship(
                                         ),
                                     )
                                 )
+                        elif dp > 2 and (len(coords) * hw.lncs_per_chip) % dp == 0:
+                            eff_tp = (len(coords) * hw.lncs_per_chip) // dp
+                            slices_with_order.append(
+                                (
+                                    orig_idx,
+                                    _build_slice(
+                                        slice_id=f"{pool_id}_tp{eff_tp}_dp{dp}",
+                                        pool_id=pool_id,
+                                        pool_role=role,
+                                        model=model,
+                                        stage_chip_groups=(coords,),
+                                        hw=hw,
+                                        dp_degree=dp,
+                                        tp_degree_override=eff_tp,
+                                    ),
+                                )
+                            )
                         else:
                             slices_with_order.append(
                                 (
@@ -977,12 +1054,14 @@ def solve_stack(
         pid_a = ordered_pools[0].pool_id if len(ordered_pools) >= 1 else "pool_a"
         pid_b = ordered_pools[1].pool_id if len(ordered_pools) >= 2 else "pool_b"
         pid_c = ordered_pools[2].pool_id if len(ordered_pools) >= 3 else "pool_c"
+        pool_c_tp = ordered_pools[2].tp if len(ordered_pools) >= 3 else None
         pool_c_dp = ordered_pools[2].dp if len(ordered_pools) >= 3 else 1
         return _solve_canonical_10_4_2(
             hw=resolved_hw,
             models=ordered_models,
             transport=stack.runtime.interstage_transport,
             pool_ids=(pid_a, pid_b, pid_c),
+            pool_c_tp=pool_c_tp,
             pool_c_dp=pool_c_dp,
             mailbox_buckets=stack.runtime.nki_comm_mailboxes,
             min_microbatches=stack.runtime.min_microbatches,

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Typer + Rich CLI for NKI Magic Box (`plan`, `up`, `launch`, `bench`, `cache`, `doctor`)."""
+"""Typer + Rich CLI for NKI Magic Box (`plan`, `export-mesh`, `up`, `launch`, `bench`, `cache`, `doctor`)."""
 
 from __future__ import annotations
 
@@ -34,6 +34,7 @@ from nki_box.gateway.app import (
     _fallback_build_plan_from_stack,
     create_gateway_app,
 )
+from nki_box.planner.mesh_export import CostTier, render_mesh_export_yaml
 
 app = typer.Typer(
     name="nki-box",
@@ -52,6 +53,52 @@ def _load_stack(stack_path: Path) -> StackConfig:
         raise typer.Exit(code=2)
     raw = yaml.safe_load(stack_path.read_text(encoding="utf-8"))
     return StackConfig.model_validate(raw)
+
+
+def resolve_kernel_policy_override(cli_policy: KernelPolicy | None) -> KernelPolicy | None:
+    """Resolve effective kernel policy from explicit CLI flag, `NKI_KERNEL_POLICY`, or `NKI_BOX_USE_PATCH`."""
+    if cli_policy is not None:
+        return cli_policy
+
+    raw_policy = os.environ.get("NKI_KERNEL_POLICY", "").strip().lower()
+    if raw_policy:
+        try:
+            return KernelPolicy(raw_policy)
+        except ValueError as exc:
+            valid = ", ".join(p.value for p in KernelPolicy)
+            raise ValueError(
+                f"Invalid NKI_KERNEL_POLICY={raw_policy!r} (expected one of: {valid})"
+            ) from exc
+
+    raw_patch = os.environ.get("NKI_BOX_USE_PATCH", "").strip().lower()
+    if raw_patch:
+        if raw_patch in ("0", "false", "off", "no"):
+            return KernelPolicy.FALLBACK_ONLY
+        if raw_patch in ("1", "true", "on", "yes"):
+            return KernelPolicy.NKI_FIRST
+        raise ValueError(
+            f"Invalid NKI_BOX_USE_PATCH={raw_patch!r} (expected 0 or 1)"
+        )
+
+    return None
+
+
+def _apply_kernel_policy(stack: StackConfig, policy: KernelPolicy | None) -> StackConfig:
+    if policy is None:
+        return stack
+    updated_pools = [p.model_copy(update={"kernel_policy": policy}) for p in stack.pools]
+    return stack.model_copy(update={"pools": updated_pools})
+
+
+def _validate_pool_filter(stack: StackConfig, pool_id: str | None) -> None:
+    if pool_id is None:
+        return
+    valid_ids = [p.pool_id for p in stack.pools]
+    if pool_id not in valid_ids:
+        console.print(
+            f"[red]Unknown --pool '{pool_id}'.[/red] Available pools in stack: {', '.join(valid_ids)}"
+        )
+        raise typer.Exit(code=2)
 
 
 def _check_nki_sdk_available() -> bool:
@@ -269,6 +316,76 @@ def cmd_plan(
         raise typer.Exit(code=2)
 
 
+@app.command("export-mesh")
+def cmd_export_mesh(
+    stack_yaml: Path = typer.Argument(..., help="Path to MagicBoxStack YAML file."),
+    node_id: str | None = typer.Option(
+        None,
+        "--node-id",
+        help="Override exported MagicBoxMesh node_id slug.",
+    ),
+    tailscale_ip: str = typer.Option(
+        "100.64.30.1",
+        "--tailscale-ip",
+        help="Tailscale/private IP address for exported slice endpoints.",
+    ),
+    cost_tier: CostTier = typer.Option(
+        "spot_burst",
+        "--cost-tier",
+        help="Mesh cost tier (spot_burst, economy, workhorse, flagship).",
+    ),
+    base_port: int = typer.Option(
+        8000,
+        "--base-port",
+        min=1024,
+        max=65000,
+        help="Starting TCP port assigned sequentially across exported slices (:8000, :8001, ...).",
+    ),
+    output: Path | None = typer.Option(
+        None,
+        "--output",
+        "-o",
+        help="Optional output YAML path (prints to stdout when omitted).",
+    ),
+    fragment: bool = typer.Option(
+        False,
+        "--fragment",
+        help="Emit a reusable magic-box-node/v1 node fragment instead of standalone magic-box-mesh/v1 MeshConfig.",
+    ),
+) -> None:
+    """Export a MagicBoxStack YAML into a MagicBoxMesh (`magic-box-mesh/v1` or `magic-box-node/v1`) config."""
+    stack = _load_stack(stack_yaml)
+    hw_profile = load_hardware_profile(stack.hardware.instance_type)
+    try:
+        plan = _call_solve_stack(stack, hw_profile, strict=False)
+        stack_ref = (
+            f"nki-magic-box/{stack_yaml.as_posix()}"
+            if not stack_yaml.is_absolute()
+            else stack_yaml.name
+        )
+        rendered = render_mesh_export_yaml(
+            stack,
+            hw=hw_profile,
+            plan=plan,
+            node_id=node_id,
+            tailscale_ip=tailscale_ip,
+            cost_tier=cost_tier,
+            base_port=base_port,
+            stack_config_ref=stack_ref,
+            fragment=fragment,
+        )
+    except ValueError as exc:
+        console.print(f"[red]Mesh export error:[/red] {exc}")
+        raise typer.Exit(code=2) from exc
+
+    if output is not None:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(rendered, encoding="utf-8")
+        console.print(f"[green]Exported MagicBoxMesh YAML:[/green] {output}")
+    else:
+        typer.echo(rendered, nl=False)
+
+
 @app.command("up")
 def cmd_up(
     stack_yaml: Path = typer.Argument(..., help="Path to MagicBoxStack YAML file."),
@@ -282,19 +399,26 @@ def cmd_up(
     ),
     host: str = typer.Option("127.0.0.1", "--host", help="Bind host address."),
     port: int = typer.Option(8000, "--port", help="Bind TCP port."),
+    pool: str | None = typer.Option(
+        None,
+        "--pool",
+        help="Optional single pool_id to serve exclusively on this port (e.g. pool_a, pool_b, pool_c).",
+    ),
     kernel_policy: KernelPolicy | None = typer.Option(
         None,
         "--kernel-policy",
-        help="Override kernel dispatch policy for all pools.",
+        help="Override kernel dispatch policy for all pools (or set NKI_KERNEL_POLICY / NKI_BOX_USE_PATCH).",
     ),
 ) -> None:
     """Start the unified NKI Magic Box API Gateway + Web Dashboard (`--simulate` for $0 CPU dry-run)."""
     stack = _load_stack(stack_yaml)
-    if kernel_policy is not None:
-        updated_pools = [
-            p.model_copy(update={"kernel_policy": kernel_policy}) for p in stack.pools
-        ]
-        stack = stack.model_copy(update={"pools": updated_pools})
+    try:
+        effective_policy = resolve_kernel_policy_override(kernel_policy)
+    except ValueError as exc:
+        console.print(f"[red]Kernel policy error:[/red] {exc}")
+        raise typer.Exit(code=2) from exc
+    stack = _apply_kernel_policy(stack, effective_policy)
+    _validate_pool_filter(stack, pool)
 
     has_silicon = bool(detect_neuron_devices()) and _check_nki_sdk_available()
     if not simulate and not has_silicon:
@@ -306,23 +430,30 @@ def cmd_up(
         raise typer.Exit(code=2)
 
     resolved_mode: Literal["silicon", "sim"] = "sim" if simulate else "silicon"
-    gateway_app = create_gateway_app(stack, mode=resolved_mode)
+    try:
+        gateway_app = create_gateway_app(stack, mode=resolved_mode, pool_filter=pool)
+    except RuntimeError as exc:
+        console.print(f"[red]Gateway startup refused:[/red] {exc}")
+        raise typer.Exit(code=2) from exc
+
+    pool_label = f", pool={pool}" if pool else ""
     if resolved_mode == "sim":
         console.print(
             f"[yellow]{SIMULATION_LABEL}[/yellow] "
             f"Unified Gateway + Dashboard on http://{host}:{port}/ "
-            f"(preset={stack.metadata.preset.value}, $0 AWS cost — silicon metrics unmeasured)"
+            f"(preset={stack.metadata.preset.value}{pool_label}, $0 AWS cost — silicon metrics unmeasured)"
         )
         console.print(
             f"  Dashboard:  http://{host}:{port}/\n"
             f"  Health:     http://{host}:{port}/health\n"
+            f"  Metrics:    http://{host}:{port}/metrics\n"
             f"  OpenAI API: http://{host}:{port}/v1/chat/completions\n"
             f"  Anthropic:  http://{host}:{port}/v1/messages"
         )
     else:
         console.print(
             f"[green]NKI Magic Box Silicon Engine[/green] starting on http://{host}:{port}/ "
-            f"(preset={stack.metadata.preset.value})"
+            f"(preset={stack.metadata.preset.value}{pool_label})"
         )
     uvicorn.run(gateway_app, host=host, port=port)
 
@@ -337,19 +468,26 @@ def cmd_launch(
     ),
     host: str = typer.Option("127.0.0.1", "--host", help="Bind host address."),
     port: int = typer.Option(8000, "--port", help="Bind TCP port."),
+    pool: str | None = typer.Option(
+        None,
+        "--pool",
+        help="Optional single pool_id to serve exclusively on this port (e.g. pool_a, pool_b, pool_c).",
+    ),
     kernel_policy: KernelPolicy | None = typer.Option(
         None,
         "--kernel-policy",
-        help="Override kernel dispatch policy for all pools.",
+        help="Override kernel dispatch policy for all pools (or set NKI_KERNEL_POLICY / NKI_BOX_USE_PATCH).",
     ),
 ) -> None:
     """Launch the Dual-Protocol OpenAI + Anthropic Gateway for a stack.yaml."""
     stack = _load_stack(stack_yaml)
-    if kernel_policy is not None:
-        updated_pools = [
-            p.model_copy(update={"kernel_policy": kernel_policy}) for p in stack.pools
-        ]
-        stack = stack.model_copy(update={"pools": updated_pools})
+    try:
+        effective_policy = resolve_kernel_policy_override(kernel_policy)
+    except ValueError as exc:
+        console.print(f"[red]Kernel policy error:[/red] {exc}")
+        raise typer.Exit(code=2) from exc
+    stack = _apply_kernel_policy(stack, effective_policy)
+    _validate_pool_filter(stack, pool)
 
     resolved_mode: Literal["silicon", "sim"]
     if mode == "auto":
@@ -358,10 +496,16 @@ def cmd_launch(
     else:
         resolved_mode = mode
 
-    gateway_app = create_gateway_app(stack, mode=resolved_mode)
+    try:
+        gateway_app = create_gateway_app(stack, mode=resolved_mode, pool_filter=pool)
+    except RuntimeError as exc:
+        console.print(f"[red]Gateway startup refused:[/red] {exc}")
+        raise typer.Exit(code=2) from exc
+
+    pool_label = f", pool={pool}" if pool else ""
     console.print(
         f"[bold]NKI Magic Box Gateway[/bold] starting on http://{host}:{port} "
-        f"(mode={resolved_mode}, preset={stack.metadata.preset.value})"
+        f"(mode={resolved_mode}, preset={stack.metadata.preset.value}{pool_label})"
     )
     uvicorn.run(gateway_app, host=host, port=port)
 

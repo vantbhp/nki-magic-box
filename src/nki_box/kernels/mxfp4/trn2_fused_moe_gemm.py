@@ -28,6 +28,48 @@ GPSIMD_GATHER_CHUNK = 512
 TRN2_FP8_E4M3_MAX = 240.0
 
 
+def validate_trn2_mxfp4_gemm_shapes(
+    m_dim: int,
+    k_dim: int,
+    half_n: int,
+    *,
+    use_fp8_double_row: bool = False,
+) -> tuple[int, int, int, int]:
+    """Validate `(M, K, N//2)` tile divisibility so trailing elements are never silently truncated."""
+    if m_dim <= 0 or m_dim > SBUF_PARTITIONS:
+        raise ValueError(f"m_dim must be in [1, {SBUF_PARTITIONS}], got {m_dim}")
+    if k_dim <= 0 or half_n <= 0:
+        raise ValueError(f"k_dim and half_n must be positive, got k_dim={k_dim}, half_n={half_n}")
+    n_half_tile = min(half_n, 256)
+    if half_n % n_half_tile != 0:
+        raise ValueError(
+            f"half_n ({half_n}) must be divisible by n_half_tile ({n_half_tile}) "
+            "to prevent silent column truncation."
+        )
+    num_n_tiles = half_n // n_half_tile
+
+    if use_fp8_double_row:
+        if k_dim % 2 != 0:
+            raise ValueError(f"FP8 double_row mode requires even K dimension, got K={k_dim}")
+        k_pairs_total = k_dim // 2
+        p_tile = min(k_pairs_total, SBUF_PARTITIONS)
+        if k_pairs_total % p_tile != 0:
+            raise ValueError(
+                f"K//2 ({k_pairs_total}) must be divisible by p_tile ({p_tile}) "
+                "to prevent silent K-tile truncation."
+            )
+        num_k_tiles = k_pairs_total // p_tile
+    else:
+        p_tile = min(k_dim, SBUF_PARTITIONS)
+        if k_dim % p_tile != 0:
+            raise ValueError(
+                f"K ({k_dim}) must be divisible by p_tile ({p_tile}) "
+                "to prevent silent K-tile truncation."
+            )
+        num_k_tiles = k_dim // p_tile
+    return p_tile, num_k_tiles, n_half_tile, num_n_tiles
+
+
 @dataclass(frozen=True, slots=True)
 class BufferFootprint:
     """Single SBUF or PSUM tensor allocation entry."""
@@ -514,15 +556,37 @@ def _define_trn2_mxfp4_nki_kernel(
             use_scalar_alu_dequant: Use Vector-Engine `uint32` ALU decoding instead of LUT gathers.
         """
         k_dim, m_dim = x_t_hbm.shape
-        _, half_n = w_packed_hbm.shape
+        w_k_dim, half_n = w_packed_hbm.shape
+        if k_dim != w_k_dim:
+            raise ValueError(
+                f"K dimension mismatch: x_t_hbm has K={k_dim}, w_packed_hbm has K={w_k_dim}"
+            )
+        if m_dim <= 0 or m_dim > 128:
+            raise ValueError(f"m_dim must be in [1, 128], got {m_dim}")
+        if k_dim <= 0 or half_n <= 0:
+            raise ValueError(
+                f"k_dim and half_n must be positive, got k_dim={k_dim}, half_n={half_n}"
+            )
         n_dim = half_n * 2
         p_max = 128
         n_half_tile = min(half_n, 256)
+        if half_n % n_half_tile != 0:
+            raise ValueError(
+                f"half_n ({half_n}) must be divisible by n_half_tile ({n_half_tile}) "
+                "to prevent silent column truncation."
+            )
         num_n_tiles = half_n // n_half_tile
 
         if use_fp8_double_row:
+            if k_dim % 2 != 0:
+                raise ValueError(f"FP8 double_row mode requires even K dimension, got K={k_dim}")
             k_pairs_total = k_dim // 2
             p_tile = min(k_pairs_total, p_max)
+            if k_pairs_total % p_tile != 0:
+                raise ValueError(
+                    f"K//2 ({k_pairs_total}) must be divisible by p_tile ({p_tile}) "
+                    "to prevent silent K-tile truncation."
+                )
             num_k_tiles = k_pairs_total // p_tile
             x_tile_shape: tuple[int, ...] = (p_tile, 2, m_dim)
             w_tile_shape: tuple[int, ...] = (p_tile, 2, n_half_tile)
@@ -532,6 +596,11 @@ def _define_trn2_mxfp4_nki_kernel(
             s_hi_src_hbm = scale_hi_hbm.reshape((k_pairs_total, 2, half_n))
         else:
             p_tile = min(k_dim, p_max)
+            if k_dim % p_tile != 0:
+                raise ValueError(
+                    f"K ({k_dim}) must be divisible by p_tile ({p_tile}) "
+                    "to prevent silent K-tile truncation."
+                )
             num_k_tiles = k_dim // p_tile
             x_tile_shape = (p_tile, m_dim)
             w_tile_shape = (p_tile, n_half_tile)
@@ -824,6 +893,19 @@ def simulate_trn2_mxfp4_gemm(
     block_size: int = OCP_MXFP4_BLOCK_SIZE,
 ) -> NDArray[np.float32]:
     """Run real `nki.simulate` for `trn2_mxfp4_fused_gemm_nki` honoring `dequant_mode` & `CompileConfig`."""
+    if x.ndim != 2 or w_packed.ndim != 2 or x.shape[1] != w_packed.shape[0]:
+        raise ValueError(
+            f"Incompatible GEMM shapes: x={x.shape}, w_packed={w_packed.shape}"
+        )
+    m_dim, k_dim = x.shape
+    _, half_n = w_packed.shape
+    validate_trn2_mxfp4_gemm_shapes(
+        m_dim,
+        k_dim,
+        half_n,
+        use_fp8_double_row=(compute_dtype == "fp8"),
+    )
+
     kernel = get_trn2_mxfp4_nki_kernel(allocator_mode)
     if not is_nki_sdk_available() or kernel is None:
         raise RuntimeError(
@@ -831,10 +913,6 @@ def simulate_trn2_mxfp4_gemm(
         )
 
     nki = importlib.import_module("nki")
-
-    k_dim, half_n = w_packed.shape
-    if compute_dtype == "fp8" and k_dim % 2 != 0:
-        raise ValueError(f"FP8 double_row mode requires even K dimension, got K={k_dim}")
 
     scales_expanded = np.repeat(w_scales, block_size, axis=0)[:k_dim, :]
     scale_lo = np.ascontiguousarray(scales_expanded[:, :half_n].astype(np.uint32))

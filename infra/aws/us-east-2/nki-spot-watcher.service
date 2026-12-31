@@ -8,8 +8,9 @@ Wants=network-online.target
 Type=simple
 Restart=always
 RestartSec=2
-Environment=NKI_GATEWAY_DRAIN_URL=http://127.0.0.1:8000/v1/internal/spot/drain
-ExecStart=/usr/bin/env bash -c 'set -euo pipefail; while true; do TOKEN=$(curl -fsS -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 60" || true); if [ -n "$TOKEN" ]; then ACTION=$(curl -fsS -H "X-aws-ec2-metadata-token: $TOKEN" "http://169.254.169.254/latest/meta-data/spot/instance-action" 2>/dev/null || true); if [ -n "$ACTION" ]; then logger -t nki-spot-watcher "SPOT ITN RECEIVED: $ACTION"; curl -fsS -X POST "$NKI_GATEWAY_DRAIN_URL" -H "Content-Type: application/json" -d "$ACTION" || true; sleep 10; fi; fi; sleep 2; done'
+Environment=NKI_GATEWAY_DRAIN_URL=http://127.0.0.1:8000/internal/drain
+EnvironmentFile=-/etc/nki-magic-box/spot-watcher.env
+ExecStart=/usr/bin/env bash -c 'set -euo pipefail; while true; do TOKEN=$(curl -fsS -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 60" || true); if [ -n "$TOKEN" ]; then ACTION=$(curl -fsS -H "X-aws-ec2-metadata-token: $TOKEN" "http://169.254.169.254/latest/meta-data/spot/instance-action" 2>/dev/null || true); if [ -n "$ACTION" ]; then logger -t nki-spot-watcher "SPOT ITN RECEIVED: $ACTION"; DRAIN_TOK="${NKI_BOX_DRAIN_TOKEN:-${NKI_BOX_WORKER_TOKEN:-}}"; AUTH_HDR=(); if [ -n "$DRAIN_TOK" ]; then AUTH_HDR=(-H "X-Internal-Token: $DRAIN_TOK"); fi; curl -fsS -X POST "$NKI_GATEWAY_DRAIN_URL" -H "Content-Type: application/json" "${AUTH_HDR[@]}" -d "$ACTION" || true; sleep 10; fi; fi; sleep 2; done'
 
 [Install]
 WantedBy=multi-user.target

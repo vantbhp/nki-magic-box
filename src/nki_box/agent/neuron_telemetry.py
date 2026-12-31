@@ -8,6 +8,7 @@ import subprocess
 from pathlib import Path
 from typing import Any, Literal
 
+from nki_box.contracts.hardware import HardwareProfile, load_hardware_profile
 from nki_box.contracts.placement import PlacementPlan
 from nki_box.contracts.telemetry import ChipTelemetry
 
@@ -27,8 +28,39 @@ class NeuronTelemetryCollector:
     remains strictly ``None`` — never fabricated.
     """
 
-    def __init__(self, *, dev_dir: Path = Path("/dev")) -> None:
+    def __init__(
+        self,
+        *,
+        dev_dir: Path = Path("/dev"),
+        hardware_profile: HardwareProfile | None = None,
+    ) -> None:
         self._dev_dir = dev_dir
+        self._hardware_profile = hardware_profile
+
+    def _resolve_profile(self, plan: PlacementPlan) -> HardwareProfile | None:
+        if self._hardware_profile is not None:
+            return self._hardware_profile
+        try:
+            return load_hardware_profile(plan.hardware_profile)
+        except FileNotFoundError:
+            return None
+
+    def _chip_geometry(self, plan: PlacementPlan) -> tuple[int, int, float]:
+        profile = self._resolve_profile(plan)
+        lncs_per_chip = max(1, plan.total_lncs // max(1, plan.total_chips))
+        if profile is not None:
+            return max(1, profile.torus_cols), lncs_per_chip, profile.hbm_gib_per_chip
+        cols = 4 if plan.total_chips > 1 else 1
+        hbm_per_chip = (
+            round(
+                sum(slc.total_hbm_gib for slc in plan.slices)
+                / max(1, sum(len(st.chips) for slc in plan.slices for st in slc.stages)),
+                2,
+            )
+            if plan.slices
+            else 96.0
+        )
+        return cols, lncs_per_chip, hbm_per_chip
 
     def has_physical_silicon(self) -> bool:
         return bool(detect_neuron_devices(self._dev_dir))
@@ -98,7 +130,7 @@ class NeuronTelemetryCollector:
                 except (TypeError, ValueError):
                     continue
 
-        lncs_per_chip = max(1, plan.total_lncs // max(1, plan.total_chips))
+        torus_cols, lncs_per_chip, hbm_total_gib = self._chip_geometry(plan)
         frames: list[ChipTelemetry] = []
         for chip_id in range(plan.total_chips):
             pool_id, stage_id = lookup.get(chip_id, (None, None))
@@ -109,13 +141,13 @@ class NeuronTelemetryCollector:
             frames.append(
                 ChipTelemetry(
                     chip_id=chip_id,
-                    row=chip_id // 4,
-                    col=chip_id % 4,
+                    row=chip_id // torus_cols,
+                    col=chip_id % torus_cols,
                     pool_id=pool_id,
                     stage_id=stage_id,
                     lnc_utilization_pct=lnc_utils,
                     hbm_used_gib=per_chip_hbm_gib.get(chip_id),
-                    hbm_total_gib=96.0,
+                    hbm_total_gib=hbm_total_gib,
                     temp_celsius=per_chip_temp.get(chip_id),
                     neuronlink_errors=per_chip_errors.get(chip_id),
                     kernel_engine=kernel_engine,
@@ -136,17 +168,18 @@ class NeuronTelemetryCollector:
                 return self.parse_neuron_monitor_snapshot(raw, plan, kernel_engine="nki-native")
 
         lookup = self._build_chip_lookup(plan)
+        torus_cols, lncs_per_chip, hbm_total_gib = self._chip_geometry(plan)
         engine: Literal["nki-native", "cpu-sim"] = "cpu-sim" if mode == "sim" else "nki-native"
         return [
             ChipTelemetry(
                 chip_id=chip_id,
-                row=chip_id // 4,
-                col=chip_id % 4,
+                row=chip_id // torus_cols,
+                col=chip_id % torus_cols,
                 pool_id=lookup.get(chip_id, (None, None))[0],
                 stage_id=lookup.get(chip_id, (None, None))[1],
-                lnc_utilization_pct=[None, None, None, None],
+                lnc_utilization_pct=[None] * lncs_per_chip,
                 hbm_used_gib=None,
-                hbm_total_gib=96.0,
+                hbm_total_gib=hbm_total_gib,
                 temp_celsius=None,
                 neuronlink_errors=None,
                 kernel_engine=engine,

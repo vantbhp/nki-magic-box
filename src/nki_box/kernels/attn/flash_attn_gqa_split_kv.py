@@ -60,20 +60,23 @@ def quantize_fp8_e4m3fn(
     tensor: NDArray[np.floating[Any]],
     *,
     scale_axis: tuple[int, ...] | None = None,
+    max_val: float = FP8_E4M3FN_MAX,
 ) -> Fp8Tensor:
     """Quantize floating-point tensor into OCP FP8 E4M3FN uint8 codes + FP32 scales."""
+    if max_val <= 0.0 or max_val > FP8_E4M3FN_MAX:
+        raise ValueError(f"max_val must be in (0, {FP8_E4M3FN_MAX}], got {max_val}")
     x = np.asarray(tensor, dtype=np.float64)
     if scale_axis is None:
         amax = np.array(np.max(np.abs(x)) if x.size else 0.0, dtype=np.float64)
-        scales = np.maximum(amax / FP8_E4M3FN_MAX, 1e-12)
+        scales = np.maximum(amax / max_val, 1e-12)
         scaled = x / scales
     else:
         amax = np.max(np.abs(x), axis=scale_axis, keepdims=True)
-        scales = np.maximum(amax / FP8_E4M3FN_MAX, 1e-12)
+        scales = np.maximum(amax / max_val, 1e-12)
         scaled = x / scales
 
     sign_bit = np.signbit(scaled).astype(np.uint8) << np.uint8(7)
-    mag = np.minimum(np.abs(scaled), FP8_E4M3FN_MAX)
+    mag = np.minimum(np.abs(scaled), max_val)
     codes = np.zeros(scaled.shape, dtype=np.uint8)
 
     is_nan = np.isnan(scaled)
@@ -338,6 +341,36 @@ def reference_mla_unabsorbed_attention(
 _FLASH_ATTN_KERNEL_CACHE: dict[AllocatorMode, Any] = {}
 
 
+def validate_flash_attn_gqa_shapes(
+    h_q: int,
+    h_kv: int,
+    head_dim: int,
+    s_q: int,
+    s_kv: int,
+    kv_block_size: int = 64,
+) -> tuple[int, int, int, int]:
+    """Validate GQA FlashAttention tiling divisibility so no trailing tokens are silently dropped."""
+    if head_dim <= 0 or head_dim > 128:
+        raise ValueError(f"head_dim must be in [1, 128], got {head_dim}")
+    if h_q <= 0 or h_kv <= 0 or h_q % h_kv != 0:
+        raise ValueError(f"GQA requires positive H_q ({h_q}) divisible by H_kv ({h_kv}).")
+    if kv_block_size <= 0 or kv_block_size > 128:
+        raise ValueError(f"kv_block_size must be in [1, 128], got {kv_block_size}")
+    if s_q <= 0 or s_kv <= 0:
+        raise ValueError(f"Sequence lengths must be positive, got S_q={s_q}, S_kv={s_kv}")
+    q_tile = min(s_q, 128)
+    kv_tile = min(s_kv, min(kv_block_size, 128))
+    if s_q % q_tile != 0:
+        raise ValueError(
+            f"S_q ({s_q}) must be divisible by q_tile ({q_tile}) to prevent silent query truncation."
+        )
+    if s_kv % kv_tile != 0:
+        raise ValueError(
+            f"S_kv ({s_kv}) must be divisible by kv_tile ({kv_tile}) to prevent silent KV truncation."
+        )
+    return q_tile, s_q // q_tile, kv_tile, s_kv // kv_tile
+
+
 def _define_flash_attn_nki_kernel(
     allocator_mode: AllocatorMode = AllocatorMode.COLORING,
 ) -> Any:
@@ -382,11 +415,31 @@ def _define_flash_attn_nki_kernel(
             kv_block_size: KV block tile size (`<= 128`, divides `S_kv`).
         """
         h_q, head_dim, s_q = q_t_hbm.shape
-        h_kv, _, s_kv = k_t_hbm.shape
+        h_kv, k_head_dim, s_kv = k_t_hbm.shape
+        if head_dim != k_head_dim or head_dim <= 0 or head_dim > 128:
+            raise ValueError(
+                f"head_dim must match and lie in [1, 128], got q={head_dim}, k={k_head_dim}"
+            )
+        if h_q <= 0 or h_kv <= 0 or h_q % h_kv != 0:
+            raise ValueError(f"GQA requires H_q ({h_q}) divisible by H_kv ({h_kv}).")
+        if kv_block_size <= 0 or kv_block_size > 128:
+            raise ValueError(f"kv_block_size must be in [1, 128], got {kv_block_size}")
+        if s_q <= 0 or s_kv <= 0:
+            raise ValueError(f"Sequence lengths must be positive, got S_q={s_q}, S_kv={s_kv}")
         group_size = h_q // h_kv
 
         q_tile = min(s_q, 128)
         kv_tile = min(s_kv, min(kv_block_size, 128))
+        if s_q % q_tile != 0:
+            raise ValueError(
+                f"S_q ({s_q}) must be divisible by q_tile ({q_tile}) "
+                "to prevent silent query-tile truncation."
+            )
+        if s_kv % kv_tile != 0:
+            raise ValueError(
+                f"S_kv ({s_kv}) must be divisible by kv_tile ({kv_tile}) "
+                "to prevent silent KV-tile truncation."
+            )
         num_q_tiles = s_q // q_tile
         num_kv_tiles = s_kv // kv_tile
         mask_neg_val = -1e9
@@ -420,6 +473,7 @@ def _define_flash_attn_nki_kernel(
 
         m_running = nl.ndarray((q_tile, 1), dtype=nl.float32, buffer=nl.sbuf)
         l_running = nl.ndarray((q_tile, 1), dtype=nl.float32, buffer=nl.sbuf)
+        l_safe = nl.ndarray((q_tile, 1), dtype=nl.float32, buffer=nl.sbuf)
         o_running = nl.ndarray((q_tile, head_dim), dtype=nl.float32, buffer=nl.sbuf)
         inv_l = nl.ndarray((q_tile, 1), dtype=nl.float32, buffer=nl.sbuf)
         out_sb = nl.ndarray((q_tile, head_dim), dtype=nl.float32, buffer=nl.sbuf)
@@ -565,7 +619,14 @@ def _define_flash_attn_nki_kernel(
                         )
                         nisa.tensor_copy(dst=m_running, src=m_new)
 
-                    nisa.reciprocal(dst=inv_l, data=l_running)
+                    # Clamp denominator above eps so fully masked rows evaluate 0.0 instead of 0 * Inf = NaN
+                    nisa.tensor_scalar(
+                        dst=l_safe,
+                        data=l_running,
+                        op0=nl.maximum,
+                        operand0=1e-12,
+                    )
+                    nisa.reciprocal(dst=inv_l, data=l_safe)
                     nisa.tensor_scalar(
                         dst=out_sb,
                         data=o_running,
@@ -610,13 +671,6 @@ def simulate_flash_attn_gqa(
 
     Accepts either 3D `[H, S, D]` or 4D `[B, H, S, D]` inputs and returns matching shape.
     """
-    kernel = get_flash_attn_gqa_nki_kernel(allocator_mode)
-    if not is_nki_sdk_available() or kernel is None:
-        raise RuntimeError(
-            "AWS Neuron NKI SDK (`nki.simulate`) is not installed in this environment."
-        )
-    nki = importlib.import_module("nki")
-
     q_arr = np.asarray(q, dtype=np.float32)
     k_arr = np.asarray(k, dtype=np.float32)
     v_arr = np.asarray(v, dtype=np.float32)
@@ -631,10 +685,14 @@ def simulate_flash_attn_gqa(
 
     bsz, h_q, s_q, head_dim = q_arr.shape
     _, h_kv, s_kv, _ = k_arr.shape
-    if h_q % h_kv != 0:
-        raise ValueError(f"GQA requires H_q ({h_q}) divisible by H_kv ({h_kv}).")
-    if s_kv % min(s_kv, kv_block_size) != 0:
-        raise ValueError(f"S_kv ({s_kv}) must be divisible by kv_block_size ({kv_block_size}).")
+    validate_flash_attn_gqa_shapes(h_q, h_kv, head_dim, s_q, s_kv, kv_block_size=kv_block_size)
+
+    kernel = get_flash_attn_gqa_nki_kernel(allocator_mode)
+    if not is_nki_sdk_available() or kernel is None:
+        raise RuntimeError(
+            "AWS Neuron NKI SDK (`nki.simulate`) is not installed in this environment."
+        )
+    nki = importlib.import_module("nki")
 
     sm_scale = (1.0 / math.sqrt(head_dim)) if scale is None else float(scale)
     sim_fn = nki.simulate(kernel)

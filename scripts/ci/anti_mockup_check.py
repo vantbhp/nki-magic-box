@@ -44,7 +44,7 @@ RE_NOT_IMPLEMENTED = re.compile(r"\bNotImplementedError\b")
 RE_SLOP_CYAN = re.compile(re.escape(_SLOP_CYAN), re.IGNORECASE)
 RE_UNCONDITIONAL_SKIP = re.compile(r"@\s*pytest\.mark\.skip\s*(?:\(|$)")
 RE_HARDWARE_MARKERS = re.compile(
-    r"pytest\.mark\.(?:gate2_trn2|nki_sdk|gate3_p2p|gate3_chaos)"
+    r"pytest\.mark\.(?:gate2_trn2|silicon|nki_sdk|gate3_p2p|gate3_chaos)"
 )
 
 # Forbidden synthetic-graph & fake-allocator patterns inside CI compilation harnesses.
